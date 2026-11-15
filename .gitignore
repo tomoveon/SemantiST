@@ -46,7 +46,6 @@ unified-corpus/
 runs/
 semantic_extraction/
 /st/
-st-to-rusty-converter-old/
 .semantist-runtime/
 .runtime/
 .cur_input_*

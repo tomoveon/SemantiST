@@ -53,6 +53,11 @@ pub struct StageStats {
     pub snapshot_ns: u64,
     pub worker_roundtrip_ns: u64,
     pub worker_launch_ns: u64,
+    pub scheduler_ns: u64,
+    pub execute_input_ns: u64,
+    pub observer_ns: u64,
+    pub execution_event_ns: u64,
+    pub result_feedback_ns: u64,
     pub cache_hits: u64,
     pub saved_scans: u64,
     pub snapshot_attempts: u64,
@@ -138,6 +143,7 @@ pub struct V3GoalStage {
     pub no_state_copy: bool,
     pub no_snapshot: bool,
     no_online_reinjection: bool,
+    online_symbolic_enabled: bool,
     pub no_stg_guidance: bool,
     no_transition_guidance: bool,
     no_adaptive_reset: bool,
@@ -308,6 +314,7 @@ impl V3GoalStage {
             no_state_copy,
             no_snapshot,
             no_online_reinjection: std::env::var("SEMANTIST_EXPERIMENT_NO_ONLINE_REINJECTION").as_deref() == Ok("1"),
+            online_symbolic_enabled: std::env::var("SEMANTIST_ONLINE_SYMBOLIC").as_deref() != Ok("0"),
             no_stg_guidance,
             no_transition_guidance: std::env::var("SEMANTIST_EXPERIMENT_NO_TRANSITIONS").as_deref() == Ok("1"),
             no_adaptive_reset: std::env::var("SEMANTIST_EXPERIMENT_NO_ADAPTIVE_RESET").as_deref() == Ok("1"),
@@ -808,6 +815,7 @@ impl V3GoalStage {
             // A task distance improvement or its matching hazard-reach probe
             // establishes a concrete, task-related solver start.
             if matches!(source, "fuzz" | "relevant_reach" | "state_frontier" | "task_stagnation")
+                && self.online_symbolic_enabled
                 && !self.no_online_reinjection
                 && !self.bundle.tasks.single_cycle
                 && self.active_task_id.as_ref().is_some_and(|task| !self.stats.reached.contains(task))
@@ -888,18 +896,23 @@ impl V3GoalStage {
             let index = self.below(candidates.len() as u64) as usize;
             candidates[index]
         } else {
-            candidates.sort_by_key(|&index| self.prefixes[index].uses);
-            let least_used = self.prefixes[candidates[0]].uses;
-            let mut fair = candidates.into_iter().take_while(|&index|
+            let least_used = candidates.iter()
+                .map(|&index| self.prefixes[index].uses).min().unwrap();
+            let mut fair = candidates.into_iter().filter(|&index|
                 self.prefixes[index].uses == least_used).collect::<Vec<_>>();
-            fair.sort_by(|&left, &right| {
+            let rank = |&left: &usize, &right: &usize| {
                 let left_solver = self.prefixes[left].source == "solver";
                 let right_solver = self.prefixes[right].source == "solver";
                 right_solver.cmp(&left_solver).then_with(|| self.prefixes[left].distance
                     .partial_cmp(&self.prefixes[right].distance)
-                    .unwrap_or(std::cmp::Ordering::Equal))
-            });
+                    .unwrap_or(std::cmp::Ordering::Equal)).then_with(|| left.cmp(&right))
+            };
             let take = fair.len().min(8);
+            if fair.len() > take {
+                fair.select_nth_unstable_by(take - 1, rank);
+                fair.truncate(take);
+            }
+            fair.sort_by(rank);
             self.stats.goal_prefix_picks += 1;
             fair[self.below(take as u64) as usize]
         };
@@ -1900,6 +1913,11 @@ impl V3GoalStage {
             "snapshot_ns": self.stats.snapshot_ns,
             "worker_roundtrip_ns": self.stats.worker_roundtrip_ns,
             "worker_launch_ns": self.stats.worker_launch_ns,
+            "scheduler_ns": self.stats.scheduler_ns,
+            "execute_input_ns": self.stats.execute_input_ns,
+            "observer_ns": self.stats.observer_ns,
+            "execution_event_ns": self.stats.execution_event_ns,
+            "result_feedback_ns": self.stats.result_feedback_ns,
             "cache_hits": self.stats.cache_hits,
             "saved_scans": self.stats.saved_scans,
             "snapshot_attempts": self.stats.snapshot_attempts,
@@ -2700,6 +2718,22 @@ mod v3_stage_tests {
     }
 
     #[test]
+    fn disabled_online_symbolic_keeps_native_prefix_without_klee_queue() {
+        let mut stage = stage(false, false);
+        stage.online_symbolic_enabled = false;
+        stage.active_task_id = Some("task-array".into());
+        let input = V3Input {
+            frames: vec![Frame::new(0, BTreeMap::new(), Some(17))],
+            shared: BTreeMap::new(),
+        };
+        let path = serialize(&stage.bundle, &input.frames, &input.shared);
+        assert!(stage.remember(input, path, 0.25, "fuzz"));
+        assert!(stage.prefixes.iter().any(|prefix| prefix.source == "fuzz"));
+        assert!(!stage.solver_queue_file.exists());
+        fs::remove_dir_all(stage.run_dir).unwrap();
+    }
+
+    #[test]
     fn matching_native_hazard_reach_queues_only_its_unresolved_task() {
         let mut stage = stage(false, false);
         stage.bundle.tasks.tasks = vec![serde_json::from_value(serde_json::json!({
@@ -2914,6 +2948,25 @@ mod v3_stage_tests {
         assert_eq!(stage.prefixes.len(), 5);
         assert_eq!(stage.prefixes.last().unwrap().task_id.as_deref(), Some("task-a"));
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn goal_prefix_selection_limits_random_choice_to_eight_best_fair_prefixes() {
+        let mut stage = stage(false, false);
+        stage.active_task_id = Some("task-a".into());
+        stage.prefixes = (0..10).map(|index| V3Prefix {
+            prefix_id: format!("p-{index}"), parent_id: None,
+            task_id: Some("task-a".into()),
+            input: V3Input {
+                frames: vec![Frame::new(0, BTreeMap::new(), None)],
+                shared: BTreeMap::new(),
+            },
+            path: Vec::new(), distance: index as f64, source: "fuzz", uses: 0,
+        }).collect();
+        let selected = (0..100).map(|_| stage.choose_prefix())
+            .find(|prefix| !prefix.input.frames.is_empty()).unwrap();
+        assert!(selected.distance < 8.0);
+        fs::remove_dir_all(stage.run_dir).unwrap();
     }
 
     #[test]

@@ -13,6 +13,12 @@ from fuzzer.pipeline.probe import Observation
 import pytest
 
 
+def test_klee_internal_time_limit_precedes_outer_deadline() -> None:
+    assert solver._klee_time_limit_s(4.9) == 2
+    assert solver._klee_time_limit_s(30.0) == 28
+    assert solver._klee_time_limit_s(1.5) == 1
+
+
 def test_build_timeout_removes_stale_manifest_and_bitcode(tmp_path: Path, monkeypatch) -> None:
     tool = tmp_path / "slow-tool"
     tool.write_text("#!/bin/sh\nsleep 1\n", encoding="utf-8")
@@ -75,9 +81,16 @@ def test_query_replay_must_hit_requested_goal_and_obey_native_timeout(tmp_path: 
     klee.mkdir(parents=True)
     (klee / "manifest.json").write_text('{"imprecise": []}', encoding="utf-8")
     (klee / "bundle.bc").write_bytes(b"bc")
-    abi = abi_json(TargetAbi("FUNCTION", "TEST", [Param("X", scalar_spec("INT"), "VAR_INPUT")]))
+    x = Param("X", scalar_spec("INT"), "VAR_INPUT")
+    limit = Param("Limit", scalar_spec("INT"), "VAR_INPUT", constant=True)
+    counter = Param("Counter", scalar_spec("INT"), "VAR_IN_OUT")
+    abi = abi_json(TargetAbi("FUNCTION", "TEST", [x, limit, counter],
+                             state_fields=[limit, counter]))
+
+    commands = []
 
     def fake_run(command, **kwargs):
+        commands.append(command)
         if "-o" in command:
             Path(command[command.index("-o") + 1]).write_bytes(b"bc")
         if any("klee-out" in str(arg) for arg in command):
@@ -94,15 +107,19 @@ def test_query_replay_must_hit_requested_goal_and_obey_native_timeout(tmp_path: 
     kwargs = dict(bundle=bundle, run_dir=tmp_path / "run", target_binary=tmp_path / "target",
                   abi=abi, runtime_ids=tmp_path / "runtime.json", goal_id=7, query_id="q1",
                   task_id="t1", time_budget_s=1, prefix_frames=[{"X": "1"}],
-                  prefix_dt_ns=[None], dt_ns=123)
+                  prefix_dt_ns=[None], dt_ns=123,
+                  shared_records="Limit,INT,7\nCounter,INT,9\n")
     mismatch = solver.run_query(**kwargs)
     assert mismatch["status"] == "REPLAY_MISMATCH"
     assert "requested goal" in mismatch["reason"]
     candidate = Path(mismatch["candidate_file"]).read_text(encoding="utf-8")
     assert "0.X,INT,1\n" in candidate and "1.X,INT,3\n" in candidate
+    assert "Limit,INT,7\n" in candidate and "Counter,INT,9\n" in candidate
+    assert "0.Limit" not in candidate
     assert "0.__DT,TIME,123" in candidate and "1.__DT,TIME,123" in candidate
     driver = (tmp_path / "run" / "solver" / "queries" / "q1" / "driver.c").read_text()
     assert driver.count("semantist_step(storage, 123ULL)") == 2
+    assert any("--watchdog" in command for command in commands)
 
     Path(kwargs["runtime_ids"]).write_text(json.dumps({"entries": [{
         "runtime_id": 7, "kind": "hazard_violation", "hazard": "array_access",
@@ -117,7 +134,7 @@ def test_query_replay_must_hit_requested_goal_and_obey_native_timeout(tmp_path: 
     monkeypatch.setattr(solver, "probe", lambda *args, **kwargs: Observation(None, True, ""))
     timed_out = solver.run_query(**(kwargs | {"query_id": "q2"}))
     assert timed_out["status"] == "TIMEOUT"
-    assert timed_out["solver_scope"]["symbolic_fields"] == ["X"]
+    assert timed_out["solver_scope"]["symbolic_fields"] == ["X", "Counter"]
     assert timed_out["solver_scope"]["concrete_fields"] == timed_out["solver_scope"]["fixed_fields"]
     assert timed_out["solver_scope"]["prefix_dt_ns"] == [123]
     assert timed_out["solver_scope"]["task_id"] == "t1"

@@ -21,6 +21,7 @@ BUILD_INPUT_DIRS = ("compiler", "fuzzer/engine", "fuzzer/llm", "fuzzer/pipeline"
                     "fuzzer/runtime", "fuzzer/semantic", "fuzzer/stages", "fuzzer/scheduler")
 BUILD_INPUT_SUFFIXES = {".py", ".rs", ".c", ".h", ".sh", ".st", ".json", ".toml"}
 BUILD_CONFIGURATION = {"engine": "rust-v3", "instrumentation": "stg-ir", "profile": "release"}
+OFFLINE_SOLVER_SEED_PREFIX = "offline-solver-"
 
 
 def build_input_stats(target: dict) -> dict[str, list[int]]:
@@ -233,6 +234,34 @@ def _prepare_checked_binary(root: Path, target: dict, build: Path, staging: Path
     return checked
 
 
+def _inject_generated_property_tasks(staging: Path) -> None:
+    document = json.loads((staging / "generated-oracle.json").read_text(encoding="utf-8"))
+    properties = document.get("properties") or []
+    if not properties:
+        return
+    bundle = staging / "bundle"
+    layout = json.loads((bundle / "state-layout.json").read_text(encoding="utf-8"))
+    harness = next(region for region in layout["regions"] if region.get("source") == "harness")
+    field = next(item for item in harness["fields"] if item["name"] == "oracle_precondition_bits")
+    abi = json.loads((bundle / "abi.json").read_text(encoding="utf-8"))
+    goals_path = bundle / "goal-tasks.json"
+    goals = json.loads(goals_path.read_text(encoding="utf-8"))
+    for index, spec in enumerate(properties):
+        goals["tasks"].insert(index, {
+            "task_id": f"property:{spec['id']}", "goal_class": "defect",
+            "goal": {"hazard": "generated_property", "property": spec,
+                     "source": {"file": "target.st"},
+                     "planning_hint": (document.get("planning_hints") or {}).get(spec["id"], {})},
+            "property_bit": index,
+            "controllable_fields": [item["name"] for item in abi.get("frame_fields", [])],
+            "state_slice": [{"name": "oracle_precondition_bits", "block_kind": "INTERNAL",
+                             "region": harness["name"], "offset": field["offset"],
+                             "ctype": "uint8_t"}],
+            "symbolic_suitable": False,
+        })
+    write_json(goals_path, goals)
+
+
 def prepare_plan(root: Path, target: dict, *, timeout_s: int | None = None,
                  max_calls: int = 40, token_budget: int = 20000) -> Path:
     if not load_config().available:
@@ -258,6 +287,7 @@ def prepare_plan(root: Path, target: dict, *, timeout_s: int | None = None,
     target_binary = (build / "build" / "fuzz_target")
     if oracle_summary["properties"]:
         target_binary = _prepare_checked_binary(root, target, build, staging) / "fuzz_target"
+        _inject_generated_property_tasks(staging)
     checker_seconds = round(time.monotonic() - checker_started, 3)
     config = {
         "engine": "rust", "contract_id": _contract_id(staging),
@@ -268,6 +298,7 @@ def prepare_plan(root: Path, target: dict, *, timeout_s: int | None = None,
         "llm_preparation_unbounded": timeout_s is None,
         "llm_cache_dirs": [str(staging / "llm" / "cache")],
         "generated_oracle_file": str(staging / "generated-oracle.json"),
+        "oracle_evidence_file": str(staging / "llm" / "oracle-evidence.json"),
     }
     if target.get("property_file"):
         frozen_property = build / "source" / "output-properties.json"
@@ -303,7 +334,7 @@ def prepare_plan(root: Path, target: dict, *, timeout_s: int | None = None,
     seeds = staging / "unified-corpus" / "seeds"
     seeds.mkdir(parents=True, exist_ok=True)
     for index, path in enumerate(sorted((staging / "solver" / "reinject").glob("*.seed")), start=1):
-        shutil.copy2(path, seeds / f"offline-solver-{index:04}.seed")
+        shutil.copy2(path, seeds / f"{OFFLINE_SOLVER_SEED_PREFIX}{index:04}.seed")
     campaign.deadline = time.monotonic() + 60
     review_started = time.monotonic()
     campaign._run_confirmation()

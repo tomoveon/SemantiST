@@ -205,6 +205,15 @@ pub struct V3Path {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct V3ArrayBoundary {
+    pub field: String,
+    pub lower: i64,
+    pub upper: i64,
+    #[serde(default)]
+    pub lower_guarded: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct V3Goal {
     pub runtime_id: Option<u32>,
     pub stable_id: Option<String>,
@@ -234,6 +243,10 @@ pub struct V3Task {
     pub state_slice: Vec<StateSlice>,
     #[serde(default)]
     pub candidate_paths: Vec<V3Path>,
+    #[serde(default)]
+    pub array_boundary: Option<V3ArrayBoundary>,
+    #[serde(default)]
+    pub property_bit: Option<u8>,
     #[serde(default)]
     pub abstraction: Vec<AbstractionEntry>,
     #[serde(default)]

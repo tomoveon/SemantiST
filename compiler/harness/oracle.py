@@ -4,9 +4,18 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from decimal import Decimal
 from typing import Any
 
 from compiler.harness.abi import Param, TargetAbi, frame_params
+
+
+TEMPORAL_TYPES = frozenset({
+    "TIME", "LTIME", "DATE", "LDATE", "DATE_AND_TIME", "DT",
+    "LDATE_AND_TIME", "LDT", "TIME_OF_DAY", "TOD", "LTIME_OF_DAY", "LTOD",
+})
+TEMPORAL_UNITS = {"seconds": 1_000_000_000, "milliseconds": 1_000_000,
+                  "nanoseconds": 1}
 
 
 @dataclass(frozen=True)
@@ -16,6 +25,7 @@ class HistoryField:
     state_name: str
     access: str
     is_bool: bool
+    is_temporal: bool
 
 
 def history_fields(abi: TargetAbi) -> list[HistoryField]:
@@ -24,16 +34,19 @@ def history_fields(abi: TargetAbi) -> list[HistoryField]:
     for param in frame_params(abi):
         if param.spec.kind == "scalar":
             fields.append(HistoryField(param.name.upper(), "input", f"oracle_prev_i{param.index}",
-                                       f"frame->f{param.index - offset}", param.spec.name == "BOOL"))
+                                       f"frame->f{param.index - offset}", param.spec.name == "BOOL",
+                                       param.spec.name in TEMPORAL_TYPES))
     if abi.kind == "FUNCTION_BLOCK":
         for param in abi.outputs:
             if param.block_kind == "VAR_OUTPUT" and param.spec.kind == "scalar":
                 fields.append(HistoryField(param.name.upper(), "output", f"oracle_prev_o{param.index}",
                                            f"semantist_harness_state.inst.f{param.index - offset}",
-                                           param.spec.name == "BOOL"))
+                                           param.spec.name == "BOOL",
+                                           param.spec.name in TEMPORAL_TYPES))
     elif abi.ret is not None and abi.ret.spec.kind == "scalar":
         fields.append(HistoryField("__RESULT", "output", "oracle_prev_result",
-                                   "semantist_harness_state.result", abi.ret.spec.name == "BOOL"))
+                                   "semantist_harness_state.result", abi.ret.spec.name == "BOOL",
+                                   abi.ret.spec.name in TEMPORAL_TYPES))
     return fields
 
 
@@ -52,6 +65,16 @@ def _expression(node: Any, fields: dict[tuple[str, str], HistoryField], *,
         if isinstance(value, (int, float)) and not isinstance(value, bool) and abs(value) <= 10**18:
             return (repr(value) + "L", "number", False)
         raise OracleRejected("oracle constant is outside the supported numeric domain")
+    if set(node) == {"const", "unit"}:
+        value, unit = node["const"], node["unit"]
+        if (not isinstance(value, (int, float)) or isinstance(value, bool)
+                or not isinstance(unit, str) or unit not in TEMPORAL_UNITS):
+            raise OracleRejected("temporal constant requires a numeric value and supported unit")
+        nanoseconds = Decimal(str(value)) * TEMPORAL_UNITS[unit]
+        if (not nanoseconds.is_finite() or nanoseconds != nanoseconds.to_integral_value()
+                or not -(1 << 63) <= nanoseconds < (1 << 63)):
+            raise OracleRejected("temporal constant is outside the signed nanosecond domain")
+        return f"{int(nanoseconds)}L", "temporal", False
     if set(node) == {"field", "at"}:
         at = node["at"]
         if at not in {"input", "output", "previous_input", "previous_output"}:
@@ -63,7 +86,8 @@ def _expression(node: Any, fields: dict[tuple[str, str], HistoryField], *,
         previous = at.startswith("previous_")
         access = (f"semantist_harness_state.{field.state_name}" if previous else field.access)
         return (f"({access})" if field.is_bool else f"((long double)({access}))",
-                "bool" if field.is_bool else "number", previous)
+                "bool" if field.is_bool else "temporal" if field.is_temporal else "number",
+                previous)
     if set(node) != {"op", "args"} or not isinstance(node["args"], list):
         raise OracleRejected("oracle node requires op and args")
     op, raw = node["op"], node["args"]
@@ -84,22 +108,31 @@ def _expression(node: Any, fields: dict[tuple[str, str], HistoryField], *,
         return f"({codes[0]} {'&&' if op == 'and' else '||'} {codes[1]})", "bool", previous
     if op in {"eq", "ne", "lt", "le", "gt", "ge"}:
         if kinds[0] != kinds[1] or (kinds[0] == "bool" and op not in {"eq", "ne"}):
+            if "temporal" in kinds and "number" in kinds:
+                raise OracleRejected("temporal comparisons require constants with an explicit unit")
             raise OracleRejected(f"{op} has incompatible argument types")
+        if kinds[0] in {"number", "temporal"} and op in {"eq", "ne"}:
+            equal = f"semantist_oracle_numeric_equal({codes[0]}, {codes[1]})"
+            return (equal if op == "eq" else f"(!{equal})"), "bool", previous
         operators = {"eq": "==", "ne": "!=", "lt": "<", "le": "<=", "gt": ">", "ge": ">="}
         return f"({codes[0]} {operators[op]} {codes[1]})", "bool", previous
-    if any(kind != "number" for kind in kinds):
-        raise OracleRejected(f"{op} requires numeric arguments")
+    if any(kind not in {"number", "temporal"} for kind in kinds) or len(set(kinds)) != 1:
+        if "temporal" in kinds and "number" in kinds:
+            raise OracleRejected("temporal expressions require constants with an explicit unit")
+        raise OracleRejected(f"{op} requires compatible numeric arguments")
     if op == "between":
         return f"({codes[1]} <= {codes[0]} && {codes[0]} <= {codes[2]})", "bool", previous
     if op == "finite":
         return f"isfinite({codes[0]})", "bool", previous
     if op == "abs":
-        return f"fabsl({codes[0]})", "number", previous
+        return f"fabsl({codes[0]})", kinds[0], previous
     if op in {"min", "max"}:
         comparison = "<" if op == "min" else ">"
-        return f"(({codes[0]} {comparison} {codes[1]}) ? {codes[0]} : {codes[1]})", "number", previous
+        return f"(({codes[0]} {comparison} {codes[1]}) ? {codes[0]} : {codes[1]})", kinds[0], previous
+    if op == "mul" and kinds[0] == "temporal":
+        raise OracleRejected("temporal values cannot be multiplied")
     operator = {"add": "+", "sub": "-", "mul": "*"}[op]
-    return f"({codes[0]} {operator} {codes[1]})", "number", previous
+    return f"({codes[0]} {operator} {codes[1]})", kinds[0], previous
 
 
 def validate_document(abi: TargetAbi, document: dict[str, Any]) -> list[dict[str, Any]]:
@@ -141,14 +174,25 @@ def render_monitor(abi: TargetAbi, document: dict[str, Any] | None) -> tuple[str
     fields = history_fields(abi)
     field_map = {(field.role, field.name): field for field in fields}
     checks = []
-    for spec in properties:
+    for index, spec in enumerate(properties):
         guard, _, guard_previous = _expression(spec["when"], field_map)
         must, _, must_previous = _expression(spec["must"], field_map)
         if guard_previous or must_previous:
             guard = f"(semantist_harness_state.oracle_previous_valid && {guard})"
-        checks.append(f'    if ({guard} && !({must})) semantist_oracle_violate("{spec["id"]}");')
+        checks.append(f'    if ({guard}) {{\n'
+                      f'        semantist_harness_state.oracle_precondition_bits |= (1u << {index});\n'
+                      f'        if (!({must})) semantist_oracle_violate("{spec["id"]}");\n'
+                      '    }')
     definitions = """
+extern unsigned char __semantist_property_violation_continue(void) __attribute__((weak));
+
+static int semantist_oracle_numeric_equal(long double left, long double right) {
+    return left == right || (isnan(left) && isnan(right));
+}
+
 static void semantist_oracle_violate(const char *property_id) {
+    if (__semantist_property_violation_continue &&
+        __semantist_property_violation_continue()) return;
     fprintf(stderr, "SEMANTIST_PROPERTY_VIOLATION:%s:%llu\\n", property_id,
             (unsigned long long)(semantist_harness_state.frame_index - 1));
     fflush(stderr);
@@ -156,6 +200,7 @@ static void semantist_oracle_violate(const char *property_id) {
 }
 
 static void semantist_oracle_check(const semantist_frame_t *frame) {
+    semantist_harness_state.oracle_precondition_bits = 0;
 """ + "\n".join(checks) + "\n}\n"
     update = [f"    semantist_harness_state.{field.state_name} = (long double)({field.access});"
               for field in fields]

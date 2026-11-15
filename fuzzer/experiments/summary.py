@@ -14,17 +14,32 @@ from fuzzer.experiments.worker import result_path
 
 def _location_key(target_id: str, finding: dict) -> str:
     source = finding.get("source") or {}
-    return "|".join((target_id, str(finding.get("oracle") or ""),
-                     str(source.get("file") or ""),
-                     str(source.get("start_line") or source.get("line") or "")))
+    parts = [target_id, str(finding.get("oracle") or ""),
+             str(source.get("file") or ""),
+             str(source.get("start_line") or source.get("line") or "")]
+    if finding.get("oracle") in {"output_invariant", "generated_property"}:
+        parts.append(str(finding.get("property_id") or ""))
+    return "|".join(parts)
 
 
 def _median(values: list[float | int]) -> float | None:
     return statistics.median(values) if values else None
 
 
+def _findings(result: dict) -> list[dict]:
+    if "ordinary_findings" in result:
+        return result.get("findings", [])
+    return result.get("findings", []) + result.get("declared_property_findings", [])
+
+
+def _finding_counts(result: dict) -> tuple[int, int]:
+    if "ordinary_confirmed" in result:
+        return result.get("ordinary_confirmed", 0), result.get("silent_confirmed", 0)
+    return result.get("confirmed", 0), result.get("declared_property_confirmed", 0)
+
+
 def _first_time(result: dict, key: str) -> float | None:
-    values = [finding.get(key) for finding in result.get("findings", [])]
+    values = [finding.get(key) for finding in _findings(result)]
     numeric = [value for value in values if isinstance(value, (int, float))]
     return min(numeric) if numeric else None
 
@@ -97,11 +112,15 @@ def summarize(root: Path, jobs: list[Job]) -> dict:
                                          if finding.get("oracle") != "output_invariant"]
         for finding in planning_by_target[target_id]:
             normalized = {"oracle": finding.get("oracle"),
+                          "property_id": finding.get("property_id"),
                           "source": (finding.get("goal") or {}).get("source")}
             location = _location_key(target_id, normalized)
             case = cases.setdefault(location, {
                 "location_key": location, "target_id": target_id,
-                "oracle": normalized["oracle"], "source": normalized["source"],
+                "oracle": normalized["oracle"], "property_id": normalized["property_id"],
+                "finding_class": ("silent" if normalized["oracle"] in
+                                  {"output_invariant", "generated_property"} else "ordinary"),
+                "source": normalized["source"],
                 "root_cause_id": adjudication.get(location), "occurrences": [],
             })
             case["occurrences"].append({
@@ -115,11 +134,15 @@ def summarize(root: Path, jobs: list[Job]) -> dict:
         result = (json.loads(path.read_text(encoding="utf-8")) if path.is_file()
                   else {"status": "not_run", "supported": False, "findings": []})
         if result.get("status") == "completed" and result.get("supported"):
-            for finding in result.get("findings", []):
+            for finding in _findings(result):
                 location = _location_key(job.target["id"], finding)
                 case = cases.setdefault(location, {
                     "location_key": location, "target_id": job.target["id"],
-                    "oracle": finding.get("oracle"), "source": finding.get("source"),
+                    "oracle": finding.get("oracle"), "property_id": finding.get("property_id"),
+                    "finding_class": finding.get("finding_class") or (
+                        "silent" if finding.get("oracle") in
+                        {"output_invariant", "generated_property"} else "ordinary"),
+                    "source": finding.get("source"),
                     "root_cause_id": adjudication.get(location), "occurrences": [],
                 })
                 case["occurrences"].append({
@@ -137,7 +160,7 @@ def summarize(root: Path, jobs: list[Job]) -> dict:
     for (experiment, tool, configuration, seconds), entries in sorted(rows.items()):
         supported = [(job, result) for job, result in entries
                      if result.get("status") == "completed" and result.get("supported")]
-        found = [(job, result) for job, result in supported if result.get("confirmed", 0) > 0]
+        found = [(job, result) for job, result in supported if sum(_finding_counts(result)) > 0]
         times = [_first_time(result, "first_candidate_online_s") for _, result in supported]
         end_to_end_times = [_first_time(result, "first_candidate_end_to_end_s")
                             for _, result in supported]
@@ -150,13 +173,14 @@ def summarize(root: Path, jobs: list[Job]) -> dict:
                 for finding in planning_by_target.get(target_id, []):
                     planning_locations.add(_location_key(target_id, {
                         "oracle": finding.get("oracle"),
+                        "property_id": finding.get("property_id"),
                         "source": (finding.get("goal") or {}).get("source")}))
         planning_root_ids = {adjudication[location] for location in planning_locations
                              if location in adjudication}
         pending_locations.update(location for location in planning_locations
                                  if location not in adjudication)
         for job, result in supported:
-            for finding in result.get("findings", []):
+            for finding in _findings(result):
                 location = _location_key(job.target["id"], finding)
                 if location in adjudication:
                     root_ids.add(adjudication[location])
@@ -195,8 +219,12 @@ def summarize(root: Path, jobs: list[Job]) -> dict:
             "planned_targets": len(target_ids), "supported_targets": len(supported_target_ids),
             "target_support_rate": len(supported_target_ids) / len(target_ids),
             "runs_with_confirmed": len(found),
+            "ordinary_runs_with_confirmed": sum(
+                _finding_counts(result)[0] > 0 for _, result in supported),
+            "silent_runs_with_confirmed": sum(
+                _finding_counts(result)[1] > 0 for _, result in supported),
             "declared_property_runs_with_confirmed": sum(
-                result.get("declared_property_confirmed", 0) > 0 for _, result in supported),
+                _finding_counts(result)[1] > 0 for _, result in supported),
             "generated_property_exact_confirmed": sum(
                 result.get("generated_property_exact_confirmed", 0) for _, result in supported),
             "generated_property_estimated_confirmed": sum(
@@ -249,7 +277,7 @@ def summarize(root: Path, jobs: list[Job]) -> dict:
         for target_id, trials in sorted(by_target.items()):
             target_supported = [item for item in trials
                                 if item.get("status") == "completed" and item.get("supported")]
-            target_found = sum(item.get("confirmed", 0) > 0 for item in target_supported)
+            target_found = sum(sum(_finding_counts(item)) > 0 for item in target_supported)
             per_target.append({
                 "experiment": experiment, "tool": tool,
                 "configuration": configuration, "online_seconds": seconds,
@@ -259,9 +287,12 @@ def summarize(root: Path, jobs: list[Job]) -> dict:
                                                         for item in trials})},
                 "supported_runs": len(target_supported),
                 "runs_with_confirmed": target_found,
+                "ordinary_runs_with_confirmed": sum(
+                    _finding_counts(item)[0] > 0 for item in target_supported),
+                "silent_runs_with_confirmed": sum(
+                    _finding_counts(item)[1] > 0 for item in target_supported),
                 "declared_property_runs_with_confirmed": sum(
-                    item.get("declared_property_confirmed", 0) > 0
-                    for item in target_supported),
+                    _finding_counts(item)[1] > 0 for item in target_supported),
                 "generated_property_exact_confirmed": sum(
                     item.get("generated_property_exact_confirmed", 0)
                     for item in target_supported),
@@ -281,12 +312,16 @@ def summarize(root: Path, jobs: list[Job]) -> dict:
                     if (value := _first_time(item, "first_candidate_online_s")) is not None]),
                 "planning_stage_confirmed_locations": len({
                     _location_key(target_id, {"oracle": finding.get("oracle"),
+                                              "property_id": finding.get("property_id"),
                                               "source": (finding.get("goal") or {}).get("source")})
                     for finding in planning_by_target.get(target_id, [])})
                 if tool == "semantist" and CONFIGURATIONS[configuration]["llm"] else 0,
             })
     summary = {
-        "schema_version": "semantist.experiment-summary/1",
+        "schema_version": "semantist.experiment-summary/2",
+        "finding_definition": {"confirmed": "ordinary or silent finding confirmed by cold replay",
+                               "ordinary": "native runtime failure or instrumented semantic violation",
+                               "silent": "declared or generated output property violation"},
         "planned_unique_runs": len(jobs),
         "groups": groups,
         "unadjudicated_locations": sorted(pending_locations),

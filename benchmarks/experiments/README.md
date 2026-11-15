@@ -17,8 +17,8 @@ podman build --no-cache --format docker -f benchmarks/experiments/Containerfile 
 ```
 
 For a preliminary core-ablation check, run `bash benchmarks/experiments/run_ablation_quick.sh`.
-It prepares 100 targets once and runs `full`, `no_llm`, `no_klee`, and
-`no_native_stg` with seed 0 at 300 seconds each (400 trials). The four groups
+It prepares 100 targets once and runs `full`, `no_llm`, `no_klee_seed`, and
+`no_stg` with seed 0 at 300 seconds each (400 trials). The four groups
 run concurrently on physical CPU IDs 0-7, 8-15, 16-23, and 24-31, respectively.
 Each group runs four two-core trials at a time. The script checks that all 32
 CPU IDs are available and refer to distinct physical cores, then writes one
@@ -30,20 +30,51 @@ For the full core ablation, run `bash benchmarks/experiments/run_ablation_full.s
 It prepares 100 targets, then runs five seeds for each of four configurations
 (2,000 trials, 300 online seconds each). The groups run concurrently on
 physical CPU IDs 0-9, 10-19, 20-29, and 30-39, with five two-core trials
-per group. The script uses `localhost/semantist:exp1` by default; set
-`SEMANTIST_ABLATION_IMAGE` to use another installed image.
+per group. Rebuild `semantist:experiment` from the current source before
+running; the script uses `localhost/semantist:experiment` by default. Set
+`SEMANTIST_ABLATION_IMAGE` to use another freshly built image.
+The groups are `full`, `no_llm`, `no_klee_seed`, and `no_stg`, in that CPU order.
+Use a new experiment root: older roots retain their original configuration names
+and results.
 
 Before each frozen LLM plan, preparation retrieves target-specific chunks
 from the three OSCAT PDF manuals through a page-addressed SQLite FTS5 index.
-It also supplies the frozen target ST source and comments. The first LLM phase
+It also supplies the frozen target ST source, comments, and locally available
+STG-identified helper source. The first LLM phase
 proposes up to three typed output requirements, marked `exact` or `estimated`
 and tied to evidence. A fixed generator validates and compiles them into a C
-harness monitor. The second LLM phase plans tests against that checked binary.
+harness monitor. The monitor reports which rule preconditions were satisfied,
+so planning and online search can retain prefixes before a violation occurs.
+The second LLM phase receives the rules, cited excerpts, helper semantics,
+ABI domains and STG tasks, then plans tests against the checked binary.
+It orders property and STG risks alternately and keeps revising while
+either class has no target-specific progress, subject to the planning budget.
 `no_llm` uses the base binary; the other configurations share the checked
-binary and frozen plan. Generated property violations are reported separately
-from native crash and bounds findings. PDFs are cached under
+binary and frozen plan. The two LLM phases are removed together by `no_llm`;
+that ablation cannot attribute their individual contributions. It also does not
+import the frozen plan's offline KLEE seeds. `no_klee_seed`
+uses the same frozen LLM plan and checked binary as `full`, but excludes only
+the `offline-solver-*.seed` files from its initial corpus. The base and LLM
+seeds remain. Its shared preparation still generates those files, so this group
+measures the effect of importing solver seeds, not the cost of generating them.
+`no_stg` disables native STG guidance while retaining the same frozen LLM plan;
+the plan may still contain STG-derived tasks.
+Generated property violations count as findings and are also identified as
+silent findings, distinct from ordinary runtime and semantic-probe findings. PDFs are cached under
 `artifacts/oscat-manual-cache`; each experiment freezes its own index and
 source excerpts. Other libraries require their own supplied documentation.
+Generated oracle constants compared with TIME, DATE or related ABI types must
+declare `seconds`, `milliseconds` or `nanoseconds`; the fixed checker converts
+them to the native nanosecond representation. Unitless temporal comparisons
+are rejected before checker compilation.
+
+Component roles are separate: retrieval supplies external behavioral evidence;
+the first LLM phase defines observable requirements and the C checker detects
+their violation; STG extracts structural hazards and state dependencies; the
+second LLM phase turns both kinds of targets into concrete scan sequences;
+Offline KLEE solves narrower constraints during preparation; virtual time and
+prefix snapshots make repeated multi-scan execution controllable and cheaper.
+Only runtime evidence followed by cold replay establishes a finding.
 
 For the development improvement check, run `bash benchmarks/experiments/run_improvement.sh`.
 `improvement_targets.json` freezes the 36 FUNCTION_BLOCK targets with zero
@@ -51,8 +82,8 @@ confirmed SemantiST findings across all five `overall/full/300s` trials in
 `overall-20261110T111746`. The script verifies this selection against that
 result, then prepares and runs one `seed=0`, 100-second SemantiST trial per
 target in a new `artifacts/experiments/improvement-*` root. The `improved`
-configuration keeps LLM planning and offline KLEE seeds, with online KLEE
-disabled. Four concurrent trials use eight distinct physical cores. This is
+configuration keeps LLM planning and offline KLEE seeds.
+Four concurrent trials use eight distinct physical cores. This is
 an exploratory development run, not a matched overall comparison. The script
 also writes `candidate_recheck.json` after independently replaying saved
 native candidates. Numeric boundary observations are tracked separately from
@@ -61,8 +92,11 @@ findings because integer wrapping is exploratory under the execution contract.
 The earlier hand-written `FILTER_MAV_DW` property remains available for
 standalone opt-in use through `--property-file`; it is not part of the formal
 ablation manifest. Generated and opt-in property findings appear under
-`declared_property_findings`, while shared crash and bounds rates use only
-`findings`. A changed manifest or source file requires a new experiment root.
+`silent_findings` (and the compatibility field `declared_property_findings`).
+`findings` and `confirmed` include both ordinary and silent classes;
+`ordinary_findings` and `ordinary_confirmed` include runtime failures and
+instrumented semantic violations. `native_crash_events` counts native crashes separately.
+A changed manifest or source file requires a new experiment root.
 
 SemantiST online trials use one native executor, one feedback stream, and one
 shared corpus. `combined` uses a fixed semantic/raw split of 30%/70%; use
@@ -258,7 +292,7 @@ and rebuild. No input hashes are calculated. Formal runs check baseline build
 and run adapters, LLM configuration, and container limits before preparing
 targets. The read-only plan package keeps its
 seeds, suggestions, prompt, costs, feedback, and planning-stage findings.
-Only plan seeds and suggestions enter the five online trials. Planning-stage
+Only the selected plan seeds and suggestions enter the five online trials. Planning-stage
 findings remain in the plan package and are never counted at online time zero.
 Target compilation, STG generation, IR instrumentation, baseline binary
 preparation and the one frozen LLM plan per target finish before any online
@@ -266,16 +300,17 @@ search trial is scheduled. AFL++ copies its independent raw seed inside its
 online timer.
 
 The online wall clock starts before SemantiST campaign initialization and
-before each baseline search process launches. It includes engine initialization,
-startup symbolic work and SemantiST online KLEE. No trial gets more than its
+before each baseline search process launches. It includes engine initialization.
+No trial gets more than its
 300-second online window. Rust uses that same monotonic deadline; engine exit
 after the deadline is recorded as `engine_postdeadline`. Native confirmation
 and root-cause review follow in a separate phase.
 Rust candidate metadata records when a candidate was emitted. The default
 search records native edge novelty, state progress, finding candidates, and
 mutation/corpus counts in `metrics/engine-summary.json` and
-`metrics/events.jsonl`; the current full configuration retains bounded online
-KLEE queries and feedback reinjection.
+`metrics/events.jsonl`.
+Native engine stderr is saved to `metrics/engine-stderr.log`; only a bounded
+preview is forwarded to the trial log, including when ASan reports repeatedly.
 The result excludes candidates emitted after the online endpoint and reports
 their count separately; the raw campaign report remains available. Each
 finding's `first_candidate_online_s` is the primary time metric. Only candidates
@@ -291,7 +326,11 @@ and image installation remain separate, not part of either candidate time.
 `summary.json` reports every planned run, including unsupported and failed
 ones. It counts build and LLM planning costs once per target, and separately
 reports offline KLEE, planning review, online/review time, CPU, memory,
-throughput and feedback events. The shared build total appears in each tool
+throughput and feedback events. `runs_with_confirmed` and discovery rates
+include either ordinary or silent findings; `ordinary_runs_with_confirmed` and
+`silent_runs_with_confirmed` show each class separately. Old trial result
+files with `declared_property_findings` are included when regenerating the
+summary. The shared build total appears in each tool
 group for comparison and must not be summed across groups. A failed tool run
 returns nonzero; inspect its `result.json` and log, fix only the failure, then
 rerun that tool with `--retry-failed` on the same root. Completed trials are

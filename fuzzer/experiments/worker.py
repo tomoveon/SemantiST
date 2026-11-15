@@ -11,8 +11,8 @@ import time
 from pathlib import Path
 from typing import Any
 
-from fuzzer.experiments.artifacts import (_contract_id, _copy_template, build_path, plan_path,
-                                          validate_build_inputs, write_json)
+from fuzzer.experiments.artifacts import (OFFLINE_SOLVER_SEED_PREFIX, _contract_id, _copy_template,
+                                          build_path, plan_path, validate_build_inputs, write_json)
 from fuzzer.experiments.matrix import CONFIGURATIONS, Job, ROOT, validate_job
 from fuzzer.pipeline.campaign import Campaign
 
@@ -69,11 +69,15 @@ def _semantist_trial(root: Path, job: Job, run_dir: Path,
         source_seeds = frozen_plan / "unified-corpus" / "seeds"
         destination = run_dir / "unified-corpus" / "seeds"
         for name in plan["seed_files"]:
+            if flags.get("no_klee_seed") and name.startswith(OFFLINE_SOLVER_SEED_PREFIX):
+                continue
             shutil.copy2(source_seeds / name, destination / name)
+        planned_tasks = frozen_plan / "bundle" / "goal-tasks.json"
+        if planned_tasks.is_file():
+            shutil.copy2(planned_tasks, run_dir / "bundle" / "goal-tasks.json")
         prepared = {"plan_id": plan["plan_id"], "summary": plan["summary"],
                     "symbolic_suggestions": plan["symbolic_suggestions"],
                     "solver_hints": plan.get("solver_hints") or {}}
-        flags["symbolic_start"] = "replay"
         if plan.get("checked_binary"):
             target_binary = frozen_plan / plan["checked_binary"]
             if not target_binary.is_file():
@@ -84,10 +88,6 @@ def _semantist_trial(root: Path, job: Job, run_dir: Path,
         "prepared_llm": prepared,
         "online_budget_from_start": True,
         "full_hybrid_duration": True,
-        "symbolic_startup_budget_s": min(30.0, float(job.online_seconds) * 0.1),
-        "symbolic_startup_max_queries": 8,
-        "online_symbolic_max_queries": 4,
-        "solver_feedback_margin_s": min(15.0, max(1.0, float(job.online_seconds) * 0.05)),
         "review_budget_s": review_seconds,
         "seed": job.seed, "fuzz_timeout": job.online_seconds,
         "max_evaluations": None,
@@ -155,6 +155,8 @@ def _semantist_trial(root: Path, job: Job, run_dir: Path,
         candidate_online_s = max(0.0, round(item.get("first_candidate_s", 0) - online_start, 3))
         confirmed_findings.append({
             "oracle": item.get("oracle"), "property_id": item.get("property_id"),
+            "finding_class": ("silent" if item.get("oracle") in
+                              {"output_invariant", "generated_property"} else "ordinary"),
             "property_precision": (item.get("property_spec") or {}).get("precision"),
             "evidence_refs": (item.get("property_spec") or {}).get("evidence_refs", []),
             "source": item.get("goal", {}).get("source"),
@@ -174,7 +176,9 @@ def _semantist_trial(root: Path, job: Job, run_dir: Path,
         "reason": None if engine.get("executions", 0) else "native engine completed without executing an input",
         "supported": True,
         "symbolic_support": (report.get("execution_status") or {}).get("symbolic"),
-        "confirmed": len(common_findings),
+        "confirmed": len(confirmed_findings),
+        "ordinary_confirmed": len(common_findings),
+        "silent_confirmed": len(property_findings),
         "declared_property_confirmed": len(property_findings),
         "generated_property_confirmed": sum(
             item["oracle"] == "generated_property" for item in property_findings),
@@ -185,7 +189,9 @@ def _semantist_trial(root: Path, job: Job, run_dir: Path,
             item["oracle"] == "generated_property" and item["property_precision"] == "estimated"
             for item in property_findings),
         "excluded_outside_online_findings": len(all_findings) - len(findings),
-        "findings": common_findings,
+        "findings": confirmed_findings,
+        "ordinary_findings": common_findings,
+        "silent_findings": property_findings,
         "declared_property_findings": property_findings,
         "executions": engine.get("executions", 0), "scans": engine.get("scans", 0),
         "timeouts": engine.get("timeouts", 0),

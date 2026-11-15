@@ -40,6 +40,10 @@ static MEMORY_MEMBER_ORACLE_ENABLED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 static MEMORY_MEMBER_VIOLATION: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+static PROPERTY_ORACLE_ENABLED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static PROPERTY_ORACLE_VIOLATION: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 static ASAN_VIOLATION: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 // V3Worker contains target faults.  Keep them visible to the semantic stage
@@ -95,6 +99,42 @@ pub extern "C" fn __semantist_memory_member_bounds_continue(
         1
     } else {
         0
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn __semantist_property_violation_continue() -> u8 {
+    use std::sync::atomic::Ordering;
+    if PROPERTY_ORACLE_ENABLED.load(Ordering::Relaxed) {
+        PROPERTY_ORACLE_VIOLATION.store(true, Ordering::Relaxed);
+        1
+    } else {
+        0
+    }
+}
+
+fn property_oracle_reset() {
+    PROPERTY_ORACLE_VIOLATION.store(false, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn property_oracle_seen() -> bool {
+    PROPERTY_ORACLE_VIOLATION.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+struct PropertyOracleGuard;
+
+impl PropertyOracleGuard {
+    fn enable() -> Self {
+        property_oracle_reset();
+        PROPERTY_ORACLE_ENABLED.store(true, std::sync::atomic::Ordering::Relaxed);
+        Self
+    }
+}
+
+impl Drop for PropertyOracleGuard {
+    fn drop(&mut self) {
+        PROPERTY_ORACLE_ENABLED.store(false, std::sync::atomic::Ordering::Relaxed);
+        property_oracle_reset();
     }
 }
 
@@ -336,6 +376,7 @@ fn run_v3_inprocess(setup: CampaignSetup) -> Result<(), Error> {
         return Err(Error::illegal_argument("semantic map exceeds in-process buffer"));
     }
     let _memory_member_oracle = MemoryMemberOracleGuard::enable();
+    let _property_oracle = PropertyOracleGuard::enable();
     unsafe { __asan_set_error_report_callback(v3_asan_report) };
     __semantist_semantic_buffer_size.store(setup.semantic_map_size, std::sync::atomic::Ordering::Relaxed);
     let (edges, semantic_map, telemetry) = unsafe {
@@ -347,7 +388,9 @@ fn run_v3_inprocess(setup: CampaignSetup) -> Result<(), Error> {
     };
     let (time_observer, edges_observer, semantic_observer, telemetry_observer, mut feedback, mut objective) =
         semantist_feedbacks!(&setup, edges, semantic_map, telemetry, None);
-    let goal_observer = GoalStateObserver::new(&bundle);
+    let mut goal_observer = GoalStateObserver::new(&bundle);
+    // The execution outcome supplies the final state and every frame after execute_input.
+    goal_observer.set_active(false);
     let goal_handle = goal_observer.handle();
     let mut state = semantist_new_state!(&setup, &mut feedback, &mut objective);
     let mut fuzzer = StdFuzzer::builder()
@@ -439,14 +482,21 @@ fn run_v3_inprocess(setup: CampaignSetup) -> Result<(), Error> {
             }
         } else {
             memory_member_oracle_reset();
+            property_oracle_reset();
             ASAN_VIOLATION.store(false, std::sync::atomic::Ordering::Relaxed);
             let mut cache = harness_cache.lock().expect("v3 cache");
             match execute_with_cache(&data, &harness_bundle, &mut cache) {
                 Ok(executed) => {
                     let member_violation = memory_member_oracle_seen();
+                    let property_violation = property_oracle_seen();
                     let asan_violation = ASAN_VIOLATION.load(std::sync::atomic::Ordering::Relaxed);
+                    if property_violation { cache.clear(); }
                     *harness_outcome.lock().expect("v3 outcome") = Some(executed);
-                    if member_violation || asan_violation { ExitKind::Crash } else { ExitKind::Ok }
+                    if member_violation || property_violation || asan_violation {
+                        ExitKind::Crash
+                    } else {
+                        ExitKind::Ok
+                    }
                 },
                 Err(error) => {
                     eprintln!("[v3] execution error: {error}");
@@ -512,12 +562,16 @@ fn run_v3_inprocess(setup: CampaignSetup) -> Result<(), Error> {
     println!("[v3] in-process engine: {} tasks, budget {:?}", bundle.tasks.tasks.len(), budget);
     while started.elapsed() < budget && (config.v3_full_duration
         || config.fuzz_iterations.is_none_or(|limit| stage.stats.executions < limit)) {
+        let scheduler_started = std::time::Instant::now();
         let scheduled_task = stage.select_task();
         if !config.v3_full_duration && !bundle.tasks.tasks.is_empty() && scheduled_task.is_none() { break; }
         let bytes = stage.next_input();
+        stage.stats.scheduler_ns += scheduler_started.elapsed().as_nanos() as u64;
         let task = stage.current_solver_task_id().map(str::to_owned).or(scheduled_task);
         let input = BytesInput::new(bytes);
+        let execute_started = std::time::Instant::now();
         let exit_kind = fuzzer.execute_input(&mut state, &mut executor, &mut manager, &input)?;
+        stage.stats.execute_input_ns += execute_started.elapsed().as_nanos() as u64;
         let stage_exit_kind = v3_stage_exit_kind(
             WORKER_CRASHED.swap(false, std::sync::atomic::Ordering::Relaxed),
             exit_kind,
@@ -542,19 +596,26 @@ fn run_v3_inprocess(setup: CampaignSetup) -> Result<(), Error> {
         }
         let mut observers = executor.observers_mut();
         let observer = &mut observers[&goal_handle];
+        let observer_started = std::time::Instant::now();
         if let Some(ref executed) = executed {
-            observer.observe_trace_with_frames(executed,
-                stage.current_input_frames().unwrap_or(&[]), &bundle.abi.action_fields());
+            observer.observe_trace_with_frames_for_task(executed,
+                stage.current_input_frames().unwrap_or(&[]), &bundle.abi.action_fields(),
+                task.as_deref());
         }
+        stage.stats.observer_ns += observer_started.elapsed().as_nanos() as u64;
+        let event_started = std::time::Instant::now();
         stage.record_execution(task.as_deref(), executed.as_ref());
+        stage.stats.execution_event_ns += event_started.elapsed().as_nanos() as u64;
         let distance = task
             .as_deref()
             .map(|task_id| observer.distance(task_id))
             .unwrap_or(f64::INFINITY);
         let state_values = observer.values();
         let best_frame = task.as_deref().and_then(|task_id| observer.best_frame(task_id));
+        let feedback_started = std::time::Instant::now();
         stage.on_result(&stage_exit_kind, &semantic, distance, best_frame, task.as_deref(), state_values, executed.as_ref(), observer.frame_feedback())
             .map_err(Error::illegal_argument)?;
+        stage.stats.result_feedback_ns += feedback_started.elapsed().as_nanos() as u64;
         let (hits, saved, _, attempts, validations, invalidations) = executor.cache_stats();
         stage.record_cache(hits, saved, attempts, validations, invalidations);
         if !config.v3_full_duration && stage.all_goals_reached() { break; }

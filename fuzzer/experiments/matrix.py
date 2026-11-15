@@ -68,7 +68,7 @@ def make_matrix(manifest: Path = MANIFEST, selection: Path = SELECTION) -> list[
 
     for tool in ("semantist", "icsquartz", "aflpp"):
         add("overall", roster, tool, "full", 300)
-    for configuration in ("full", "no_llm", "no_klee", "no_native_stg"):
+    for configuration in ("full", "no_llm", "no_klee_seed", "no_stg"):
         add("core_ablation", roster, "semantist", configuration, 300)
     for configuration in ("single_frame", "ordinary_multiframe", "guided_multiframe"):
         add("multicycle", focus, "semantist", configuration, 300)
@@ -79,11 +79,11 @@ def make_matrix(manifest: Path = MANIFEST, selection: Path = SELECTION) -> list[
 
 
 CONFIGURATIONS = {
-    "full": {"llm": True},
+    "full": {"llm": True, "no_symbolic": True},
     "improved": {"llm": True, "no_symbolic": True},
-    "no_llm": {"llm": False},
-    "no_klee": {"llm": True, "no_symbolic": True},
-    "no_native_stg": {"llm": True, "no_stg_guidance": True},
+    "no_llm": {"llm": False, "no_symbolic": True},
+    "no_klee_seed": {"llm": True, "no_symbolic": True, "no_klee_seed": True},
+    "no_stg": {"llm": True, "no_symbolic": True, "no_stg_guidance": True},
     "single_frame": {"llm": False, "no_symbolic": True,
                      "no_stg_guidance": True, "single_frame": True},
     "ordinary_multiframe": {"llm": False, "no_symbolic": True,

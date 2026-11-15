@@ -26,6 +26,11 @@ _UNSIGNED_TYPE_NAMES = {
 }
 
 
+def _klee_time_limit_s(remaining_s: float) -> int:
+    # KLEE's watchdog needs time to halt and flush states before our deadline.
+    return max(1, int(remaining_s - 2.0))
+
+
 def _run_with_deadline(command: list[str], *, timeout: float) -> subprocess.CompletedProcess[str]:
     """Run one tool in a process group and enforce the query deadline."""
     # Unit tests replace subprocess.run with a deterministic fake. Preserve
@@ -423,7 +428,8 @@ def run_query(
         "--external-calls=none",
         "--search=dfs",
         "--exit-on-error-type=ReportError",
-        f"--max-time={max(1, math.ceil(klee_time))}",
+        f"--max-time={_klee_time_limit_s(klee_time)}",
+        "--watchdog",
         f"--max-memory={int(memory_mb)}",
         f"--output-dir={output_dir}",
         str(linked),
@@ -473,14 +479,14 @@ def run_query(
     class _Frames:
         def __init__(self, entries, shared_entries):
             self.params = [_SpecParam(entry) for entry in entries]
-            self.state_fields = [_SpecParam(entry) for entry in shared_entries]
+            self.state_fields = [_SpecParam(entry, shared=True) for entry in shared_entries]
 
     class _SpecParam:
-        def __init__(self, entry):
+        def __init__(self, entry, *, shared=False):
             self.name = entry["name"]
             self.spec = _Spec(entry["spec"])
             self.block_kind = entry.get("block_kind", "VAR_INPUT")
-            self.constant = False
+            self.constant = bool(entry.get("constant", shared and self.block_kind == "VAR_INPUT"))
             self.index = entry.get("index")
 
     class _Spec:

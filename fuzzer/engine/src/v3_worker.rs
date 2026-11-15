@@ -73,6 +73,7 @@ fn v3_worker_loop(mut stream: UnixStream, bundle: &V3Bundle, cache_enabled: bool
         v3_clear_maps();
         unsafe { std::ptr::write_bytes(__semantist_telemetry_buffer.as_mut_ptr(), 0, TELEMETRY_SIZE) };
         memory_member_oracle_reset();
+        property_oracle_reset();
         ASAN_VIOLATION.store(false, std::sync::atomic::Ordering::Relaxed);
         let result = execute_with_cache(&bytes, bundle, &mut cache);
         let error = result.as_ref().err().cloned();
@@ -81,6 +82,7 @@ fn v3_worker_loop(mut stream: UnixStream, bundle: &V3Bundle, cache_enabled: bool
         let parser_rejected = error.as_deref().is_some_and(|value| value.starts_with("parser reject:"));
         let crashed = error.is_some() && !parser_rejected
             || memory_member_oracle_seen()
+            || property_oracle_seen()
             || ASAN_VIOLATION.load(std::sync::atomic::Ordering::Relaxed)
             || hazard_ids.iter().any(|id| semantic.get(*id as usize).copied().unwrap_or(0) > 0);
         let mut outcome = result.ok();

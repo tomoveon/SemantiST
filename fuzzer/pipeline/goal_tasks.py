@@ -272,7 +272,8 @@ def _array_guard_values(expression: Any, specs: dict[str, dict[str, Any]]) -> di
 
 def _persistent_array_boundary_prefixes(task: dict[str, Any], action_specs: dict[str, dict[str, Any]],
                                         defaults: dict[str, str], guard_frame: dict[str, str],
-                                        state_update_reads: dict[str, set[str]] | None = None
+                                        state_update_reads: dict[str, set[str]] | None = None,
+                                        guarded_inputs: set[str] | None = None,
                                         ) -> list[list[dict[str, str]]]:
     goal = task.get("terminal_goal_expression") or {}
     operands = goal.get("operands") or []
@@ -311,9 +312,15 @@ def _persistent_array_boundary_prefixes(task: dict[str, Any], action_specs: dict
                 if entry.get("role") == "input" and entry.get("symbol") in dependencies
                 and entry.get("type_name") == "BOOL"
                 and entry.get("seed_field") in action_specs][:3]
+    switches = [field for field in switches if field not in (guarded_inputs or set())]
     sequences = []
     for control in controls[:2]:
-        for values in itertools.product(("0", "1"), repeat=len(switches)):
+        for switch in switches:
+            active = {**guard_frame, control: str(upper + 1)}
+            pulse = {**active, switch: "1"}
+            sequences.append([dict(defaults), pulse] + [dict(active)
+                             for _ in range(min(299, count + 3) - 1)])
+        for values in itertools.product(("1", "0"), repeat=len(switches)):
             active = {**guard_frame, control: str(upper + 1), **dict(zip(switches, values))}
             sequences.append([dict(defaults)] + [dict(active) for _ in range(min(299, count + 3))])
     return sequences
@@ -347,7 +354,8 @@ def _planned_prefixes(abi: dict[str, Any], task: dict[str, Any], conditions_in: 
     for field, op, constant in conditions:
         guard_frame[field] = _condition_value(action_specs[field], op, constant)
     sequences.extend(_persistent_array_boundary_prefixes(
-        task, action_specs, defaults, guard_frame, state_update_reads))
+        task, action_specs, defaults, guard_frame, state_update_reads,
+        {field for field, _, _ in conditions}))
     guard_scalar_fields = [name for name, spec in action_specs.items()
                            if spec.get("kind") == "scalar" and spec.get("name") not in ("REAL", "LREAL")]
     guard_literals = sorted(value for value in analysis.collect_literals(task)

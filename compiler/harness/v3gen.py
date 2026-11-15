@@ -177,6 +177,7 @@ def state_declarations(abi: TargetAbi) -> list[str]:
         "uint8_t initialized;",
         "uint8_t budget_exceeded;",
         "uint8_t oracle_previous_valid;",
+        "uint8_t oracle_precondition_bits;",
     ]
     lines += [f"long double {field.state_name};" for field in history_fields(abi)]
     return lines
@@ -336,7 +337,9 @@ def _state_dump_lines(abi: TargetAbi) -> list[str]:
             lines.append(f"semantist_dump_opaque(stream, &{access}, sizeof({access}));")
         else:
             lines.append(f"semantist_dump_hex(stream, &{access}, sizeof({access}));")
-    lines.append('fprintf(stream, "}}\\n");')
+    separator = "," if not first else ""
+    lines.append('fprintf(stream, "' + separator + '\\"__ORACLE_PRECONDITION_BITS\\":%u}}\\n", '
+                 '(unsigned)semantist_harness_state.oracle_precondition_bits);')
     lines.append("fflush(stream);")
     return lines
 
@@ -1273,22 +1276,41 @@ SEMANTIST_DRIVER static void semantist_function_call(semantist_frame_t *local) {
 
 
 def _function_state_dump_lines(abi: TargetAbi) -> str:
-    lines: list[str] = []
+    lines: list[str] = ['fprintf(stream, "{\\"frame\\":%llu,\\"fields\\":{", (unsigned long long)frame_index);']
+    first = True
     for param in list(abi.state_fields or []) + list(abi.params):
         if param.block_kind == "VAR_IN_OUT":
             access = _external_storage_name(param) if _uses_external_storage(param) else f"{STATE_VAR}.{_storage_name(param)}"
-            lines.append(f'fprintf(stream, "\\"%s\\":");' % param.name)
-            lines.append(f'fprintf(stream, "%lld", (long long){access});')
+            separator = "" if first else ","
+            lines.append(f'fprintf(stream, "{separator}\\"{param.name}\\":");')
+            if param.spec.kind == "scalar":
+                if param.spec.name in ("REAL", "LREAL"):
+                    lines.append(f"semantist_dump_float(stream, (double){access});")
+                elif param.spec.c_type and param.spec.c_type.startswith("u"):
+                    lines.append(f'fprintf(stream, "%llu", (unsigned long long){access});')
+                else:
+                    lines.append(f'fprintf(stream, "%lld", (long long){access});')
+            else:
+                lines.append(f"semantist_dump_hex(stream, &{access}, sizeof({access}));")
+            first = False
     if abi.ret is not None:
         spec = abi.ret.spec
-        lines.append('fprintf(stream, "\\"__result\\":");')
+        separator = "" if first else ","
+        lines.append(f'fprintf(stream, "{separator}\\"__result\\":");')
         if spec.kind == "scalar":
-            if spec.c_type and spec.c_type.startswith("u"):
+            if spec.name in ("REAL", "LREAL"):
+                lines.append(f"semantist_dump_float(stream, (double){STATE_VAR}.result);")
+            elif spec.c_type and spec.c_type.startswith("u"):
                 lines.append(f'fprintf(stream, "%llu", (unsigned long long){STATE_VAR}.result);')
             else:
                 lines.append(f'fprintf(stream, "%lld", (long long){STATE_VAR}.result);')
         else:
             lines.append(f"semantist_dump_hex(stream, &{STATE_VAR}.result, sizeof({STATE_VAR}.result));")
+        first = False
+    separator = "" if first else ","
+    lines.append('fprintf(stream, "' + separator + '\\"__ORACLE_PRECONDITION_BITS\\":%u}}\\n", '
+                 '(unsigned)semantist_harness_state.oracle_precondition_bits);')
+    lines.append("fflush(stream);")
     return "\n            ".join(lines)
 
 

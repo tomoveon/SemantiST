@@ -25,6 +25,16 @@ condition; use multiple frames only when the supplied effects or temporal goal
 justify them. Never invent fields, probes, prefix IDs, model support or findings.
 Use action_forms for exact JSON shapes: pulse is BOOL only, frames and times are
 positive integers, and every input value must fit its ABI type.
+TIME, DATE, DATE_AND_TIME and their long or abbreviated ABI variants take raw
+nanoseconds in test inputs; oracle constants with explicit units are converted
+by the checker before execution.
+For generated properties, use cited_evidence and planning_hint to identify
+valid inputs and the state setup needed to satisfy rule_preconditions.
+For a range or monotonic property, try both rising and falling transitions
+with interior values. Avoid input extremes that make the required output range
+cover the entire ABI output domain; such a test cannot distinguish a violation.
+Include at least one plan for each required_plan_classes entry in the batch.
+A property plan does not replace a plan for a structural STG risk.
 Produce distinct plans whose native execution could reach the target or improve
 coverage, valid state or target distance. Symbolic field suggestions must name
 controllable frame ABI fields; they do not establish a solver result. Optional
@@ -32,7 +42,8 @@ solver_triggers may name task_distance_improved, native_hazard_reach,
 state_frontier or task_stagnation when the supplied task supports them.
 Read previous_feedback before revising: correct rejected values and actions,
 preserve the original plan's task and evidence, and do not repeat rejected or
-non-novel actions. The native executor, KLEE and finding verifier decide outcomes.
+non-novel actions. A plan with generic coverage but no target_progress should
+be revised toward its named task. The native executor, KLEE and finding verifier decide outcomes.
 For typed scalar arrays, use a JSON list of ABI element values; the validator
 packs it into native bytes. For output properties, initialize persistent state
 in one frame and test a changed input in a later frame.
@@ -136,6 +147,15 @@ def run_plan_batches(campaign: Any) -> None:
                        offline=offline, max_calls=max_calls)
     abi = json.loads((campaign.bundle / "abi.json").read_text(encoding="utf-8"))
     goals = json.loads((campaign.bundle / "goal-tasks.json").read_text(encoding="utf-8"))
+    evidence_path = Path(campaign.config.get("oracle_evidence_file") or
+                         campaign.run_dir / "llm" / "oracle-evidence.json")
+    evidence = (json.loads(evidence_path.read_text(encoding="utf-8"))
+                if evidence_path.is_file() else [])
+    evidence_by_id = {item["id"]: item for item in evidence if isinstance(item, dict) and item.get("id")}
+    helper_semantics = [
+        {"ref": item["id"], "text": item.get("text", "")[:1800]}
+        for item in evidence if isinstance(item, dict) and str(item.get("id", "")).startswith("helper:")
+    ][:3]
     probe_audit = audit_probe_completeness(campaign.run_dir)
     probe_status_by_runtime: dict[int, set[str]] = {}
     probe_source_by_runtime: dict[int, dict[str, Any]] = {}
@@ -164,14 +184,33 @@ def run_plan_batches(campaign: Any) -> None:
             "candidate_paths": [], "abstraction": [], "symbolic_suitable": False,
         })
     for spec in reversed(list(getattr(campaign, "generated_properties", {}).values())):
+        if any(task.get("task_id") == f"property:{spec['id']}" for task in planning_tasks):
+            continue
         planning_tasks.insert(0, {
             "task_id": f"property:{spec['id']}", "goal_class": "defect",
             "goal": {"hazard": "generated_property", "property": spec,
-                     "source": {"file": spec["evidence_refs"][0]}},
+                     "source": {"file": "target.st"},
+                     "planning_hint": (getattr(campaign, "oracle_planning_hints", {}) or {}).get(
+                         spec["id"], {})},
             "controllable_fields": [field["name"] for field in abi.get("frame_fields", [])],
             "state_slice": [], "candidate_paths": [], "abstraction": [],
             "symbolic_suitable": False,
         })
+    property_tasks = [task for task in planning_tasks
+                      if (task.get("goal") or {}).get("hazard") in
+                      {"generated_property", "user_property"}]
+    stg_tasks = [task for task in planning_tasks if task not in property_tasks]
+    if property_tasks and stg_tasks:
+        planning_tasks = []
+        for index in range(max(len(property_tasks), len(stg_tasks))):
+            if index < len(property_tasks):
+                planning_tasks.append(property_tasks[index])
+            if index < len(stg_tasks):
+                planning_tasks.append(stg_tasks[index])
+    task_classes = {str(task["task_id"]):
+                    "property" if task in property_tasks else "stg"
+                    for task in planning_tasks}
+    required_progress_classes = {"property", "stg"} if property_tasks and stg_tasks else set()
     for task in planning_tasks:
         goal = dict(task.get("goal") or {})
         runtime_id = goal.get("runtime_id")
@@ -193,6 +232,12 @@ def run_plan_batches(campaign: Any) -> None:
             "probe_status": sorted(probe_status_by_runtime.get(goal.get("runtime_id"), []))
             or [probe_audit["status"]],
             "source_excerpt": campaign._source_excerpt({**task, "goal": goal}),
+            "cited_evidence": [
+                {"ref": ref, "text": evidence_by_id[ref].get("text", "")[:1800]}
+                for ref in refs if ref in evidence_by_id
+            ] if goal.get("hazard") == "generated_property" else [],
+            "rule_preconditions": (goal.get("property") or {}).get("when"),
+            "planning_hint": goal.get("planning_hint") or {},
             "candidate_paths": (task.get("candidate_paths") or [])[:8],
             "state_slice": task.get("state_slice") or [],
             "array_boundary": task.get("array_boundary"),
@@ -227,6 +272,8 @@ def run_plan_batches(campaign: Any) -> None:
     valid_count = 0
     native_valid_count = 0
     useful_count = 0
+    target_progress_count = 0
+    target_progress_classes: set[str] = set()
     seed_count = 0
     used_tokens = 0
     planning_deadline = min(campaign.deadline, getattr(campaign, "startup_deadline", campaign.deadline))
@@ -263,7 +310,9 @@ def run_plan_batches(campaign: Any) -> None:
     completed_rounds = 0
     for round_index in range(1, rounds + 1):
         if (time.monotonic() >= planning_deadline or round_index > max_calls
-                or used_tokens >= token_budget or useful_count >= batch_size
+                or used_tokens >= token_budget
+                or (target_progress_count >= batch_size
+                    and required_progress_classes <= target_progress_classes)
                 or (coverage_only and native_valid_count > 0)):
             break
         completed_rounds += 1
@@ -271,6 +320,13 @@ def run_plan_batches(campaign: Any) -> None:
         first = ((round_index - 1) * task_limit) % len(task_items)
         round_context = dict((task_items[(first + offset) % len(task_items)])
                              for offset in range(min(task_limit, len(task_items))))
+        round_required_classes = sorted(
+            (required_progress_classes - target_progress_classes) & {
+                task_classes[task_id] for task_id in round_context})
+        if len(round_required_classes) > batch_size:
+            first_class = (round_index - 1) % len(round_required_classes)
+            round_required_classes = (round_required_classes[first_class:] +
+                                      round_required_classes[:first_class])[:batch_size]
         examples = [_example(abi, contract_id, task_id, task["evidence_refs"])
                     for task_id, task in list(round_context.items())[:1]]
         request = {
@@ -290,6 +346,8 @@ def run_plan_batches(campaign: Any) -> None:
                  "actions": [{"op": "set", "inputs": {"ABI_FIELD": "typed value"}}]},
             ],
             "contract_id": contract_id, "batch_size": batch_size,
+            "required_plan_classes": round_required_classes,
+            "progressed_plan_classes": sorted(target_progress_classes),
             "round": round_index, "remaining_calls": max_calls - round_index + 1,
             "remaining_tokens": token_budget - used_tokens,
             "max_frames_per_plan": max_frames,
@@ -298,6 +356,7 @@ def run_plan_batches(campaign: Any) -> None:
                     "shared_fields": [field for field in abi.get("shared_fields", [])
                                       if field.get("block_kind") == "VAR_IN_OUT"]},
             "cycle_effects": effect, "tasks": list(round_context.values()),
+            "helper_semantics": helper_semantics,
             "probe_audit": {"status": probe_audit["status"],
                             "risk_count": probe_audit.get("risk_count"),
                             "incomplete_count": probe_audit.get("incomplete_count"),
@@ -393,10 +452,37 @@ def run_plan_batches(campaign: Any) -> None:
                                       if type(goal_id) is int else None)
                     if not is_finding_candidate(candidate_info):
                         candidate_info = classify(observation, campaign.model.runtime_index)
-                native_summary["goal_hit"] = bool(
+                goal_hit = bool(
                     is_finding_candidate(candidate_info)
                     and ((goal_id is not None and candidate_info.get("runtime_id") == goal_id)
                          or (property_id and candidate_info.get("property_id") == property_id)))
+                valid_observation = (not observation.scan_budget and not observation.timed_out
+                                     and observation.returncode == 0)
+                state = None
+                distance = None
+                novel_hits = set()
+                novel_state = False
+                improved = False
+                target_reach = False
+                if valid_observation:
+                    state = campaign._solver_state_key(task_id, observation)
+                    distance = campaign._solver_task_distance(
+                        task_id, parse_testcase(testcase, campaign._abi_like()), observation)
+                    novel_hits = set(observation.hits) - native_hits
+                    novel_state = state is not None and state not in native_states
+                    improved = (distance is not None and task_id in best_distance
+                                and distance < best_distance[task_id])
+                    target_reach = bool(set(round_context[task_id].get("reach_runtime_ids") or [])
+                                        .intersection(observation.hits))
+                target_progress = goal_hit or improved or target_reach
+                native_summary.update({"new_runtime_hits": sorted(novel_hits),
+                                       "new_valid_state": novel_state,
+                                       "distance": distance,
+                                       "best_distance_before": best_distance.get(task_id),
+                                       "improved_distance": improved,
+                                       "target_reach": target_reach,
+                                       "target_progress": target_progress,
+                                       "goal_hit": goal_hit})
                 if is_finding_candidate(candidate_info):
                     # A native replay that already reaches a finding is a
                     # valid plan outcome.  Requiring a separate non-finding
@@ -413,6 +499,16 @@ def run_plan_batches(campaign: Any) -> None:
                                                  provenance_source="llm", depth=len(frames),
                                                  task_id=task_id)
                     useful_count += 1
+                    if target_progress:
+                        target_progress_count += 1
+                        target_progress_classes.add(task_classes[task_id])
+                    if valid_observation:
+                        native_hits.update(observation.hits)
+                        if state is not None:
+                            native_states.add(state)
+                        if distance is not None:
+                            best_distance[task_id] = min(distance, best_distance.get(task_id, distance))
+                            solver_distances[task_id] = min(distance, solver_distances.get(task_id, distance))
                     reason = "planning_finding_candidate"
                 elif observation.scan_budget:
                     reason = "instrumentation_abort_scan_budget"
@@ -420,21 +516,7 @@ def run_plan_batches(campaign: Any) -> None:
                     reason = "native_replay_failed_or_timed_out"
                 else:
                     native_valid_count += 1
-                    state = campaign._solver_state_key(task_id, observation)
-                    distance = campaign._solver_task_distance(
-                        task_id, parse_testcase(testcase, campaign._abi_like()), observation)
-                    novel_hits = set(observation.hits) - native_hits
-                    novel_state = state is not None and state not in native_states
-                    improved = (distance is not None and task_id in best_distance
-                                and distance < best_distance[task_id])
-                    goal_hit = False
-                    native_summary.update({"new_runtime_hits": sorted(novel_hits),
-                                           "new_valid_state": novel_state,
-                                           "distance": distance,
-                                           "best_distance_before": best_distance.get(task_id),
-                                           "improved_distance": improved,
-                                           "goal_hit": goal_hit})
-                    gained = bool(novel_hits or novel_state or improved or goal_hit)
+                    gained = bool(novel_hits or novel_state or target_progress)
                     if gained or seed_count == 0:
                         seed_dir = campaign.run_dir / "unified-corpus" / "seeds"
                         seed_dir.mkdir(parents=True, exist_ok=True)
@@ -444,6 +526,9 @@ def run_plan_batches(campaign: Any) -> None:
                         seed_count += 1
                         if gained:
                             useful_count += 1
+                        if target_progress:
+                            target_progress_count += 1
+                            target_progress_classes.add(task_classes[task_id])
                         if supported:
                             existing = campaign.llm_symbolic_suggestions.setdefault(task_id, [])
                             existing.extend(name for name in supported if name not in existing)
@@ -467,7 +552,7 @@ def run_plan_batches(campaign: Any) -> None:
             except Exception as error:  # noqa: BLE001 - baseline search remains available
                 reason = f"native_plan_error: {str(error)[:300]}"
             round_feedback.append({"plan": plan, "task_id": task_id,
-                                   "status": ("useful" if reason == "native_gain" else
+                                   "status": ("useful" if reason in {"native_gain", "planning_finding_candidate"} else
                                               "valid" if reason == "native_valid_seed" else "rejected"),
                                    "reason": reason, "native_replay": native_summary})
         feedback = round_feedback
@@ -483,6 +568,8 @@ def run_plan_batches(campaign: Any) -> None:
         "status": "useful" if useful_count else "native_valid" if native_valid_count else "failed",
         "valid_plans": valid_count, "native_valid_plans": native_valid_count,
         "useful_plans": useful_count, "seed_files": seed_count,
+        "target_progress_plans": target_progress_count,
+        "target_progress_classes": sorted(target_progress_classes),
         "rounds": completed_rounds, "tokens": used_tokens,
     }
     campaign.metrics.event("llm_planning_finished" if native_valid_count else "llm_planning_failed",

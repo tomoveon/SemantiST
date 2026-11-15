@@ -84,6 +84,12 @@ impl GoalStateObserver {
 
     pub fn observe_trace_with_frames(&mut self, outcome: &ExecOutcome,
                                      frames: &[Frame], input_fields: &[V3Field]) {
+        self.observe_trace_with_frames_for_task(outcome, frames, input_fields, None);
+    }
+
+    pub fn observe_trace_with_frames_for_task(&mut self, outcome: &ExecOutcome,
+                                              frames: &[Frame], input_fields: &[V3Field],
+                                              active_task_id: Option<&str>) {
         if !outcome.final_state.is_empty() {
             self.state.clone_from(&outcome.final_state);
         }
@@ -105,7 +111,8 @@ impl GoalStateObserver {
             let mut distances = std::collections::BTreeMap::new();
             let mut abstractions = std::collections::BTreeMap::new();
             let mut polarities = std::collections::BTreeMap::new();
-            for task in &self.tasks.tasks {
+            for task in self.tasks.tasks.iter().filter(|task| active_task_id
+                .is_none_or(|task_id| task.task_id == task_id)) {
                 let (mut distance, buckets) = self.score_task_values(task, &values);
                 if task.goal_class == "defect" && task.goal.runtime_id
                     .is_some_and(|id| !observation.goal_hits.contains(&id))
@@ -159,6 +166,11 @@ impl GoalStateObserver {
     }
 
     fn score_task_values(&self, task: &V3Task, values: &std::collections::BTreeMap<String, i128>) -> (f64, Vec<i64>) {
+        if let Some(bit) = task.property_bit {
+            let bits = value_for_field(values, "oracle_precondition_bits").unwrap_or(0);
+            let reached = bits & (1i128 << bit) != 0;
+            return (if reached { 0.0 } else { 1.0 }, vec![if reached { 1 } else { 0 }]);
+        }
         let mut abstraction_distance = f64::INFINITY;
         let mut buckets = Vec::new();
         for entry in &task.abstraction {
@@ -188,7 +200,27 @@ impl GoalStateObserver {
             }
             if known { path_distance = path_distance.min(total); }
         }
-        (if path_distance.is_finite() { path_distance } else { abstraction_distance }, buckets)
+        let mut distance = if path_distance.is_finite() { path_distance } else { abstraction_distance };
+        if let Some(boundary) = &task.array_boundary {
+            if let Some(value) = value_for_field(values, &boundary.field) {
+                let upper = i128::from(boundary.upper);
+                let lower = i128::from(boundary.lower);
+                let width = (upper - lower + 1).max(1) as f64;
+                let upper_distance = (upper + 1 - value).max(0) as f64 / width;
+                let boundary_distance = if boundary.lower_guarded {
+                    upper_distance
+                } else {
+                    upper_distance.min((value - lower + 1).max(0) as f64 / width)
+                };
+                distance = if distance.is_finite() {
+                    distance.max(boundary_distance)
+                } else {
+                    boundary_distance
+                };
+                buckets.push(i64::try_from(value.clamp(lower, upper + 1)).unwrap_or(boundary.upper));
+            }
+        }
+        (distance, buckets)
     }
 
     fn condition_distance(&self, condition: &V3Condition, values: &std::collections::BTreeMap<String, i128>, polarity: Option<&str>) -> Option<f64> {
@@ -426,6 +458,104 @@ mod v3_observer_tests {
         }], ..ExecOutcome::default() };
         observer.observe_trace(&reached);
         assert_eq!(observer.distance("defect"), 0.0);
+    }
+
+    #[test]
+    fn array_boundary_distance_tracks_multiframe_state_progress() {
+        let task: V3Task = serde_json::from_value(serde_json::json!({
+            "task_id": "sequence", "goal_class": "defect",
+            "goal": {"runtime_id": 7, "hazard": "array_access"},
+            "array_boundary": {"field": "STATE", "lower": 0, "upper": 63,
+                               "lower_guarded": true},
+            "candidate_paths": [{"path_id": "p", "conditions": [
+                {"lhs": {"field": "STATE"}, "op": ">=", "rhs": {"const": 0}}
+            ]}]
+        })).unwrap();
+        let mut observer = GoalStateObserver {
+            name: Cow::Borrowed("test"),
+            tasks: V3Tasks { schema_version: "x".into(), contract_id: None, target: None,
+                single_cycle: false, unknown_cycle_effects: false, tasks: vec![task] },
+            layout: V3Layout { total_size: 0, snapshot_schema_version: 1,
+                harness_region_index: None, regions: vec![] },
+            state: Vec::new(), distances: HashMap::new(), abstractions: HashMap::new(),
+            best_frames: HashMap::new(), frame_feedback: Vec::new(), active: true,
+        };
+        let outcome = ExecOutcome { observations: vec![
+            FrameObservation { frame_index: 0, logical_time_ns: 0,
+                values: [("STATE".into(), 0)].into(), goal_hits: vec![] },
+            FrameObservation { frame_index: 1, logical_time_ns: 1,
+                values: [("STATE".into(), 32)].into(), goal_hits: vec![] },
+            FrameObservation { frame_index: 2, logical_time_ns: 2,
+                values: [("STATE".into(), 63)].into(), goal_hits: vec![] },
+        ], ..ExecOutcome::default() };
+        observer.observe_trace(&outcome);
+        let feedback = observer.frame_feedback();
+        assert!(feedback[0].distances["sequence"] > feedback[1].distances["sequence"]);
+        assert!(feedback[1].distances["sequence"] > feedback[2].distances["sequence"]);
+        assert!(feedback[2].distances["sequence"] > 0.0);
+        assert_eq!(observer.best_frame("sequence"), Some(2));
+        assert_eq!(observer.abstraction("sequence"), Some([63].as_slice()));
+        let reached = ExecOutcome { observations: vec![FrameObservation {
+            frame_index: 0, logical_time_ns: 3,
+            values: [("STATE".into(), 64)].into(), goal_hits: vec![7],
+        }], ..ExecOutcome::default() };
+        observer.observe_trace(&reached);
+        assert_eq!(observer.distance("sequence"), 0.0);
+    }
+
+    #[test]
+    fn active_task_scoring_preserves_other_goal_hits() {
+        let tasks = ["active", "other"].into_iter().enumerate().map(|(index, name)| {
+            serde_json::from_value(serde_json::json!({
+                "task_id": name, "goal_class": "defect",
+                "goal": {"runtime_id": index + 1},
+                "candidate_paths": [{"path_id": "p", "conditions": [
+                    {"lhs": {"field": "X"}, "op": ">=", "rhs": {"const": 1}}
+                ]}]
+            })).unwrap()
+        }).collect();
+        let mut observer = GoalStateObserver {
+            name: Cow::Borrowed("test"),
+            tasks: V3Tasks { schema_version: "x".into(), contract_id: None, target: None,
+                single_cycle: false, unknown_cycle_effects: false, tasks },
+            layout: V3Layout { total_size: 0, snapshot_schema_version: 1,
+                harness_region_index: None, regions: vec![] },
+            state: Vec::new(), distances: HashMap::new(), abstractions: HashMap::new(),
+            best_frames: HashMap::new(), frame_feedback: Vec::new(), active: false,
+        };
+        let outcome = ExecOutcome { observations: vec![FrameObservation {
+            frame_index: 0, logical_time_ns: 0, values: [("X".into(), 1)].into(),
+            goal_hits: vec![1, 2],
+        }], ..ExecOutcome::default() };
+        observer.observe_trace_with_frames_for_task(&outcome, &[], &[], Some("active"));
+        assert_eq!(observer.distance("active"), 0.0);
+        assert!(observer.distance("other").is_infinite());
+        assert_eq!(observer.frame_feedback()[0].goal_hits, vec![1, 2]);
+        assert_eq!(observer.frame_feedback()[0].distances.len(), 1);
+    }
+
+    #[test]
+    fn property_precondition_bit_reduces_online_distance() {
+        let task: V3Task = serde_json::from_value(serde_json::json!({
+            "task_id": "property:range", "goal_class": "defect",
+            "goal": {"hazard": "generated_property"}, "property_bit": 1,
+            "state_slice": [{"name": "oracle_precondition_bits", "region": "harness",
+                             "offset": 0, "ctype": "uint8_t"}]
+        })).unwrap();
+        let mut observer = GoalStateObserver {
+            name: Cow::Borrowed("test"),
+            tasks: V3Tasks { schema_version: "x".into(), contract_id: None, target: None,
+                single_cycle: false, unknown_cycle_effects: false, tasks: vec![task] },
+            layout: V3Layout { total_size: 1, snapshot_schema_version: 1,
+                harness_region_index: Some(0), regions: vec![V3Region {
+                    index: 0, name: "harness".into(), size: 1, source: "harness".into(),
+                    fields: vec![], pointer_offsets: vec![] }] },
+            state: vec![0], distances: HashMap::new(), abstractions: HashMap::new(),
+            best_frames: HashMap::new(), frame_feedback: Vec::new(), active: true,
+        };
+        assert_eq!(observer.score_task(&observer.tasks.tasks[0]).0, 1.0);
+        observer.state[0] = 2;
+        assert_eq!(observer.score_task(&observer.tasks.tasks[0]).0, 0.0);
     }
 
     #[test]

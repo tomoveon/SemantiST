@@ -264,23 +264,23 @@ class _AbiLike:
 
     @property
     def params(self) -> list[_ParamLike]:
-        names = self.model.frame_names
+        entries = {entry["name"]: entry for entry in self.model.abi.get("frame_fields", [])}
         return [
-            _ParamLike(field.name, field.spec, "VAR_INPUT", False, index)
+            _ParamLike(field.name, field.spec, entry.get("block_kind", "VAR_INPUT"),
+                       bool(entry.get("constant", False)), entry.get("index", index))
             for index, field in enumerate(self.model.fields)
-            if field.name in names
+            if (entry := entries.get(field.name)) is not None
         ]
 
     @property
     def state_fields(self) -> list[_ParamLike]:
-        shared = {
-            entry["name"]
-            for entry in self.model.abi.get("shared_fields", [])
-        }
+        shared = {entry["name"]: entry for entry in self.model.abi.get("shared_fields", [])}
         return [
-            _ParamLike(field.name, field.spec, "VAR_IN_OUT" if field.name in shared else "VAR_INPUT", False, index)
+            _ParamLike(field.name, field.spec, entry.get("block_kind", "VAR_INPUT"),
+                       bool(entry.get("constant", entry.get("block_kind") == "VAR_INPUT")),
+                       entry.get("index", index))
             for index, field in enumerate(self.model.fields)
-            if field.name in shared
+            if (entry := shared.get(field.name)) is not None
         ]
 
 

@@ -29,7 +29,7 @@ python3 -m fuzzer.cli.experiment prepare --execute --allow-formal \
   --build-jobs 8 --plan-jobs 4 \
   2>&1 | tee "$run_root/prepare.log"
 
-configurations=(full no_llm no_klee no_native_stg)
+configurations=(full no_llm no_klee_seed no_stg)
 cpu_pools=(0-7 8-15 16-23 24-31)
 pids=()
 for index in "${!configurations[@]}"; do

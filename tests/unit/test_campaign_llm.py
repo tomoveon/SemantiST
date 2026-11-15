@@ -164,6 +164,25 @@ class LlmTests(unittest.TestCase):
         raw = bytes.fromhex(frames[0]["CTRL"][2:])
         self.assertEqual(raw[:4], b"\x01\x80\x03\x00")
 
+    def test_member_array_plan_encodes_typed_bytes_in_aggregate_parent(self):
+        byte = {"kind": "scalar", "name": "BYTE", "size": 1, "c_type": "uint8_t"}
+        abi = {"frame_fields": [], "shared_fields": [{
+            "name": "IP_C", "block_kind": "VAR_IN_OUT",
+            "spec": {"kind": "opaque", "name": "IP_C", "byte_size": 4,
+                     "members": [{"name": "MAILBOX", "offset": 1,
+                                  "spec": {"kind": "array", "name": "ARRAY OF BYTE",
+                                           "count": 3, "byte_size": 3, "element": byte}}]},
+        }]}
+        plan = {"plan_id": "mailbox", "actions": [{"op": "set", "inputs": {
+            "IP_C.MAILBOX": [1, 2],
+        }}]}
+        validate_plan(plan, abi=abi, contract_id=None)
+        frames = expand_plan(plan, {}, abi)
+        self.assertEqual(bytes.fromhex(frames[0]["IP_C"][2:]), b"\x00\x01\x02\x00")
+        plan["actions"][0]["inputs"]["IP_C.MAILBOX"] = [1, 256]
+        with self.assertRaises(PlanRejected):
+            validate_plan(plan, abi=abi, contract_id=None)
+
     def test_unknown_input_is_rejected(self):
         with self.assertRaises(PlanRejected):
             validate_plan({"actions": [{"op": "set", "inputs": {"Nope": 1}}]}, abi=ABI, contract_id=None)

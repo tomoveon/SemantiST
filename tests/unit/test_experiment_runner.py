@@ -24,6 +24,8 @@ def test_matrix_reuses_runs_across_the_six_comparisons():
     assert sum(job.online_seconds == 600 for job in jobs) == 200
     assert sum("overall" in job.experiments and "core_ablation" in job.experiments
                for job in jobs) == 500
+    assert {job.configuration for job in jobs if "core_ablation" in job.experiments} == {
+        "full", "no_llm", "no_klee_seed", "no_stg"}
     _, focus = load_targets()
     assert len(focus) == 20
     assert {item["kind"] for item in focus} == {"FUNCTION_BLOCK"}
@@ -57,6 +59,9 @@ def test_frozen_plan_seeds_are_imported_without_importing_prep_findings(tmp_path
     (build / "source").mkdir()
     (build / "source" / "target.st").write_text("FUNCTION INC2 END_FUNCTION")
     (build / "template" / "bundle").mkdir(parents=True)
+    base_seeds = build / "template" / "unified-corpus" / "seeds"
+    base_seeds.mkdir(parents=True)
+    (base_seeds / "seed-00000001.seed").write_text("0.X,INT,1\n")
     write_json(build / "template" / "bundle" / "execution-contract.json",
                {"contract_id": "frozen-contract"})
     write_json(build / "build.json", {"target": target,
@@ -64,12 +69,18 @@ def test_frozen_plan_seeds_are_imported_without_importing_prep_findings(tmp_path
                                        "input_stats": build_input_stats(target)})
     plan = plan_path(tmp_path, target["id"])
     (plan / "unified-corpus" / "seeds").mkdir(parents=True)
+    (plan / "unified-corpus" / "seeds" / "seed-00000001.seed").write_text("0.X,INT,1\n")
     (plan / "unified-corpus" / "seeds" / "llm-plan-0001.seed").write_text("0.X,INT,2\n")
+    (plan / "unified-corpus" / "seeds" / "offline-solver-0001.seed").write_text("0.X,INT,3\n")
+    (plan / "bundle").mkdir()
+    write_json(plan / "bundle" / "goal-tasks.json", {"tasks": [
+        {"task_id": "property:range", "property_bit": 0}]})
     write_json(plan / "generated-oracle.json",
                {"schema_version": "semantist.generated-oracle/1", "properties": []})
     write_json(plan / "plan.json", {
         "plan_id": "fixed-plan", "summary": {"status": "useful", "native_valid_plans": 1},
-        "symbolic_suggestions": {}, "seed_files": ["llm-plan-0001.seed"],
+        "symbolic_suggestions": {}, "seed_files": [
+            "seed-00000001.seed", "llm-plan-0001.seed", "offline-solver-0001.seed"],
         "planning_seconds": 8.0, "tokens": 200, "calls": 1,
         "planning_confirmed": [{"oracle": "array_access"}],
     })
@@ -79,7 +90,14 @@ def test_frozen_plan_seeds_are_imported_without_importing_prep_findings(tmp_path
             self.run_dir = run_dir
             self.phase_times_s = {"online_search": 5.0, "result_review": 0.1}
             assert kwargs["config"]["prepared_llm"]["plan_id"] == "fixed-plan"
-            assert (run_dir / "unified-corpus" / "seeds" / "llm-plan-0001.seed").read_text() == "0.X,INT,2\n"
+            assert kwargs["config"]["ablations"]["no_symbolic"] is True
+            seeds = run_dir / "unified-corpus" / "seeds"
+            assert (seeds / "seed-00000001.seed").read_text() == "0.X,INT,1\n"
+            assert (seeds / "llm-plan-0001.seed").read_text() == "0.X,INT,2\n"
+            assert (seeds / "offline-solver-0001.seed").exists() == (
+                not kwargs["config"]["ablations"].get("no_klee_seed", False))
+            assert json.loads((run_dir / "bundle" / "goal-tasks.json").read_text())["tasks"][0][
+                "task_id"] == "property:range"
             assert not (run_dir / "findings" / "confirmed").exists()
 
         def run(self):
@@ -101,6 +119,8 @@ def test_frozen_plan_seeds_are_imported_without_importing_prep_findings(tmp_path
     assert result["llm_tokens"] == 200
     assert {key: result["feedback"][key] for key in ("enqueued", "executed", "retained")} == {
         "enqueued": 3, "executed": 2, "retained": 1}
+    no_klee_seed = Job(target, "semantist", "no_klee_seed", 0, 5, ["core_ablation"])
+    assert worker.run_job(tmp_path, no_klee_seed)["status"] == "completed"
 
 
 def test_semantist_mutation_mode_reaches_campaign_worker(tmp_path, monkeypatch):
@@ -134,10 +154,10 @@ def test_semantist_mutation_mode_reaches_campaign_worker(tmp_path, monkeypatch):
     job = Job(target, "semantist", "no_llm", 0, 2, ["overall"])
     result = worker.run_job(tmp_path, job, mutation_mode="byte")
     assert result["status"] == "completed"
-    assert seen == [{"llm": False}, "byte"]
+    assert seen == [{"llm": False, "no_symbolic": True}, "byte"]
 
 
-def test_declared_property_results_are_separate_from_shared_comparison(tmp_path, monkeypatch):
+def test_declared_property_results_count_as_silent_findings(tmp_path, monkeypatch):
     target = dict(next(item for item in load_targets()[0]
                        if item["id"] == "oscat_basic_filter_mav_dw"))
     target["property_file"] = "benchmarks/oscat_basic/source/filter_mav_dw.properties.json"
@@ -175,14 +195,45 @@ def test_declared_property_results_are_separate_from_shared_comparison(tmp_path,
     monkeypatch.setattr(worker, "Campaign", FakeCampaign)
     job = Job(target, "semantist", "no_llm", 0, 2, ["core_ablation"])
     result = worker.run_job(tmp_path, job)
-    assert result["confirmed"] == 1
+    assert result["confirmed"] == 2
+    assert result["ordinary_confirmed"] == 1
+    assert result["silent_confirmed"] == 1
     assert result["declared_property_confirmed"] == 1
-    assert [item["oracle"] for item in result["findings"]] == ["array_access"]
+    assert [item["oracle"] for item in result["findings"]] == ["output_invariant", "array_access"]
+    assert [item["oracle"] for item in result["ordinary_findings"]] == ["array_access"]
+    assert [item["oracle"] for item in result["silent_findings"]] == ["output_invariant"]
+    assert [item["finding_class"] for item in result["findings"]] == ["silent", "ordinary"]
     assert [item["oracle"] for item in result["declared_property_findings"]] == ["output_invariant"]
     group = summarize(tmp_path, [job])["groups"][0]
     assert group["runs_with_confirmed"] == 1
+    assert group["ordinary_runs_with_confirmed"] == 1
+    assert group["silent_runs_with_confirmed"] == 1
     assert group["declared_property_runs_with_confirmed"] == 1
+    cases = json.loads((tmp_path / "cases.json").read_text())
+    assert {case["finding_class"] for case in cases} == {"ordinary", "silent"}
     assert os.environ.get("SEMANTIST_MUTATION_MODE") is None
+
+
+def test_summary_includes_silent_only_findings_from_existing_results(tmp_path):
+    target = load_targets()[0][0]
+    job = Job(target, "semantist", "no_llm", 0, 2, ["core_ablation"])
+    finding = {"oracle": "generated_property", "property_id": "range",
+               "source": {"file": "target.st", "line": 2},
+               "first_candidate_online_s": 0.5}
+    second = {**finding, "property_id": "monotonic"}
+    write_json(worker.result_path(tmp_path, job), {
+        "status": "completed", "supported": True, "confirmed": 0,
+        "declared_property_confirmed": 2, "findings": [],
+        "declared_property_findings": [finding, second],
+    })
+    group = summarize(tmp_path, [job])["groups"][0]
+    assert group["runs_with_confirmed"] == 1
+    assert group["ordinary_runs_with_confirmed"] == 0
+    assert group["silent_runs_with_confirmed"] == 1
+    assert group["median_first_candidate_online_s"] == 0.5
+    cases = json.loads((tmp_path / "cases.json").read_text())
+    assert {case["property_id"] for case in cases} == {"range", "monotonic"}
+    assert {case["finding_class"] for case in cases} == {"silent"}
 
 
 def test_missing_external_adapter_is_not_counted_as_supported(tmp_path):

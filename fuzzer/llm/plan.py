@@ -184,6 +184,8 @@ def _member_bytes(spec: dict[str, Any], value: Any) -> bytes:
         if len(digits) % 2 or re.fullmatch(r"[0-9a-fA-F]*", digits) is None:
             raise PlanRejected("aggregate member has invalid hexadecimal bytes")
         data = bytes.fromhex(digits)
+    elif kind == "array" and isinstance(value, list):
+        data = _array_bytes(spec, value)
     elif kind == "scalar":
         if spec.get("name") in {"REAL", "LREAL"}:
             data = struct.pack("<f" if spec.get("name") == "REAL" else "<d", float(value))

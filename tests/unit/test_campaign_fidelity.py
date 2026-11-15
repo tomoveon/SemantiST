@@ -1,5 +1,6 @@
 import json
 import subprocess
+import sys
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -10,6 +11,7 @@ import pytest
 from compiler.harness.abi import Param, TargetAbi, scalar_spec
 from fuzzer.cli.batch import _snapshot_hit_rate
 from fuzzer.pipeline.campaign import Campaign, Candidate, _normalize_ablations
+from fuzzer.pipeline.core import parse_args
 from fuzzer.pipeline.metrics import Metrics
 from fuzzer.pipeline.probe import Observation, probe
 
@@ -26,6 +28,46 @@ class _Metrics:
 
     def write_summary(self):
         pass
+
+
+def test_online_klee_is_opt_in_for_pipeline_cli(monkeypatch):
+    command = ["semantist", "--st-file", "target.st", "--function", "F",
+               "--run-dir", "run"]
+    monkeypatch.setattr(sys, "argv", command)
+    assert parse_args().online_symbolic_max_queries == 0
+    monkeypatch.setattr(sys, "argv", [*command, "--online-symbolic-max-queries", "4"])
+    assert parse_args().online_symbolic_max_queries == 4
+
+
+def test_startup_witnesses_defer_confirmation_until_review(tmp_path: Path) -> None:
+    bundle = tmp_path / "bundle"
+    bundle.mkdir()
+    (bundle / "goal-tasks.json").write_text(json.dumps({"tasks": [{
+        "task_id": "array-1", "goal": {"hazard": "array_access", "runtime_id": 7},
+        "seed_prefixes": [[{"X": "1", "N": "2", "RST": "0"}]],
+    }]}), encoding="utf-8")
+    (bundle / "abi.json").write_text(json.dumps({"frame_fields": [
+        {"name": name} for name in ("X", "N", "RST")]}), encoding="utf-8")
+    campaign = object.__new__(Campaign)
+    campaign.bundle = bundle
+    campaign.engine_deadline = time.monotonic() + 5
+    campaign.metrics = _Metrics()
+    campaign.model = SimpleNamespace(build=lambda frames: b"case")
+    campaign.properties = [{"id": "bounds", "input": "X", "window": "N", "reset": "RST"}]
+    campaign._default_action_frame = lambda abi: {"X": "0", "N": "0", "RST": "0"}
+    campaign._probe_with_deadline = lambda testcase, **kwargs: Observation(0, False, "")
+    campaign._classify_testcase = lambda observation, testcase, **kwargs: (
+        {"oracle": "output_invariant", "property_id": "bounds"}
+        if kwargs.get("expected_property_id") else
+        {"oracle": "array_access", "runtime_id": 7})
+    sources = []
+    campaign._register_candidate = lambda *args, **kwargs: sources.append(
+        kwargs["provenance_source"])
+    campaign._run_confirmation = lambda: pytest.fail("confirmation ran inside online setup")
+
+    campaign._verify_planned_prefixes()
+    campaign._verify_property_witnesses()
+    assert sources == ["planned_prefix", "property_witness"]
 
 
 def test_approximate_contract_follows_candidate_confirmation_and_report(tmp_path: Path) -> None:
@@ -404,7 +446,9 @@ def test_live_prefix_monitor_submits_cold_prefix_query(tmp_path: Path, trigger: 
     campaign.run_dir = tmp_path
     campaign.bundle = bundle
     campaign.target_binary = tmp_path / "target"
-    campaign.config = {"ablations": {}, "scan_period_ns": 99}
+    campaign.config = {"ablations": {}, "scan_period_ns": 99,
+                       "online_symbolic_warmup_s": 0.05,
+                       "online_symbolic_max_queries": 4}
     campaign.max_evaluations = 1
     campaign.started = time.monotonic()
     campaign.deadline = campaign.started + 5
@@ -420,12 +464,15 @@ def test_live_prefix_monitor_submits_cold_prefix_query(tmp_path: Path, trigger: 
 
     def fake_query(**kwargs):
         observed.update(kwargs)
+        observed["queried_at"] = time.monotonic()
         stop.set()
         return {"status": "UNSUPPORTED", "reason": "test"}
 
+    started = time.monotonic()
     with patch("compiler.symbolic.solver.run_query", side_effect=fake_query):
         campaign._run_live_prefix_solver(stop)
 
+    assert observed["queried_at"] - started >= 0.04
     assert observed["prefix_frames"] == [{"X": "1"}]
     assert observed["prefix_dt_ns"] == [17]
     assert observed["window"] == 2
@@ -450,7 +497,7 @@ def test_live_solver_ignores_unqualified_prefix_index(tmp_path: Path) -> None:
     campaign = object.__new__(Campaign)
     campaign.run_dir = tmp_path
     campaign.bundle = bundle
-    campaign.config = {"ablations": {}}
+    campaign.config = {"ablations": {}, "online_symbolic_max_queries": 4}
     campaign.max_evaluations = 1
     campaign.engine_deadline = time.monotonic() + 30
     campaign.metrics = _Metrics()
@@ -493,7 +540,7 @@ def test_live_prefix_dedup_is_per_task(tmp_path: Path) -> None:
     campaign.run_dir = tmp_path
     campaign.bundle = bundle
     campaign.target_binary = tmp_path / "target"
-    campaign.config = {"ablations": {}}
+    campaign.config = {"ablations": {}, "online_symbolic_max_queries": 4}
     campaign.max_evaluations = 2
     campaign.engine_deadline = time.monotonic() + 30
     campaign.deadline = campaign.engine_deadline
@@ -618,6 +665,35 @@ def test_engine_timeout_is_a_failed_campaign(tmp_path: Path, monkeypatch) -> Non
     report = json.loads((tmp_path / "report.json").read_text(encoding="utf-8"))
     assert report["execution_status"]["native"] == "TIMEOUT"
     assert report["symbolic_queries"][0]["query_id"] == "q-start-1"
+
+
+def test_engine_stderr_is_saved_without_forwarding_entire_log(
+    tmp_path: Path, monkeypatch, capsys,
+) -> None:
+    campaign = _engine_campaign(tmp_path)
+    campaign.metrics = Metrics(tmp_path)
+    campaign._run_confirmation = lambda: None
+    campaign._write_report = lambda: None
+    payload = b"ASan report\n" * 8000
+
+    class Completed:
+        returncode = 0
+
+        def communicate(self, timeout):
+            del timeout
+            (tmp_path / "metrics" / "summary.json").write_text(
+                '{"executions": 1, "scans": 1, "candidates": 0}', encoding="utf-8")
+            return "", None
+
+    def start(_command, **kwargs):
+        assert kwargs["env"]["SEMANTIST_ONLINE_SYMBOLIC"] == "0"
+        kwargs["stderr"].write(payload)
+        return Completed()
+
+    monkeypatch.setattr(subprocess, "Popen", start)
+    campaign.run_rust_engine()
+    assert (tmp_path / "metrics" / "engine-stderr.log").read_bytes() == payload
+    assert len(capsys.readouterr().err) < 5000
 
 
 def test_engine_nonzero_is_a_failed_campaign(tmp_path: Path, monkeypatch) -> None:

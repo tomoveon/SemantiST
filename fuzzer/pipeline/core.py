@@ -271,7 +271,7 @@ def run_campaign(args: argparse.Namespace, layout: Layout, target_bin: Path, con
         "llm_strict_planning": getattr(args, "llm_strict_planning", False),
         "symbolic_startup_budget_s": getattr(args, "symbolic_startup_budget", 30.0),
         "symbolic_startup_max_queries": 8,
-        "online_symbolic_max_queries": 4,
+        "online_symbolic_max_queries": getattr(args, "online_symbolic_max_queries", 0),
         "solver_feedback_margin_s": getattr(args, "solver_feedback_margin", 15.0),
         "llm_offline": args.llm_offline,
         "llm_cooldown_s": 120.0,
@@ -469,6 +469,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--solver-jobs", type=int, default=1)
     parser.add_argument("--no-symbolic", action="store_true")
     parser.add_argument("--symbolic-initial-only", action="store_true")
+    parser.add_argument("--online-symbolic-max-queries", type=int, default=0,
+                        help="enable up to this many online KLEE queries (default: disabled)")
     parser.add_argument("--symbolic-start", choices=("import", "replay"), default="import")
     parser.add_argument("--no-goal-prefix", action="store_true")
     parser.add_argument("--no-distance", action="store_true")
@@ -490,6 +492,8 @@ def parse_args() -> argparse.Namespace:
         help="read cached LLM plans only; no endpoint or API key is required",
     )
     args = parser.parse_args()
+    if args.online_symbolic_max_queries < 0:
+        parser.error("--online-symbolic-max-queries must be nonnegative")
     if args.full_fuzz_duration and args.full_hybrid_duration:
         parser.error("--full-fuzz-duration and --full-hybrid-duration are mutually exclusive")
     return args

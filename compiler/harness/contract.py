@@ -191,6 +191,7 @@ def harness_fields(abi: TargetAbi) -> list[FieldLayout]:
         FieldLayout("initialized", 1, 1),
         FieldLayout("budget_exceeded", 1, 1),
         FieldLayout("oracle_previous_valid", 1, 1),
+        FieldLayout("oracle_precondition_bits", 1, 1),
     ]
     from compiler.harness.oracle import history_fields
 

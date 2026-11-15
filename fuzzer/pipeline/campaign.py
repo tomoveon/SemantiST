@@ -122,6 +122,7 @@ class Campaign:
         self.generated_properties = {
             spec["id"]: spec for spec in generated_document.get("properties", [])
         }
+        self.oracle_planning_hints = generated_document.get("planning_hints") or {}
         self.time_budget_s = time_budget_s
         self.jobs = jobs
         self.seed = seed
@@ -422,6 +423,13 @@ class Campaign:
                      if item.get("task_id") == task_id), None)
         if task is None:
             return None
+        if isinstance(task.get("property_bit"), int) and observation.states:
+            bit = task["property_bit"]
+            try:
+                return 0.0 if any(int(state["__ORACLE_PRECONDITION_BITS"]) & (1 << bit)
+                                  for state in observation.states) else 1.0
+            except (KeyError, TypeError, ValueError):
+                return None
         boundary = task.get("array_boundary") or {}
         if boundary and observation.states:
             runtime_id = (task.get("goal") or {}).get("runtime_id")
@@ -573,7 +581,6 @@ class Campaign:
                     self._register_candidate(testcase, observation, info,
                                              provenance_source="planned_prefix", depth=len(prefix),
                                              task_id=task.get("task_id"))
-                    self._run_confirmation()
                     break
 
     def _verify_property_witnesses(self) -> None:
@@ -601,7 +608,6 @@ class Campaign:
                 self._register_candidate(testcase, observation, info,
                                          provenance_source="property_witness", depth=2,
                                          task_id=f"property:{spec['id']}")
-                self._run_confirmation()
 
     def _classify_testcase(self, observation: Observation, testcase: bytes, *,
                            expected_runtime_id: int | None = None,
@@ -1578,7 +1584,7 @@ class Campaign:
         minimum_margin_s = max(1.0, float(self.config.get("solver_feedback_margin_s", 15.0)))
         seen: set[tuple[str, str | None]] = set()
         processed = 0
-        max_online_queries = max(0, int(self.config.get("online_symbolic_max_queries", 4)))
+        max_online_queries = max(0, int(self.config.get("online_symbolic_max_queries", 0)))
         budget_exhausted = False
         if max_online_queries == 0:
             self.metrics.event("solver_monitor", status="DISABLED",
@@ -1588,6 +1594,10 @@ class Campaign:
             "solver_scheduler", phase="engine_live", workers=1,
             mode="rust_klee_queue",
         )
+        warmup_s = max(0.0, float(self.config.get("online_symbolic_warmup_s", 0.0)))
+        if warmup_s:
+            self.metrics.event("solver_warmup", phase="engine_live", seconds=warmup_s)
+            stop_event.wait(min(warmup_s, max(0.0, solver_deadline - time.monotonic())))
         while (not stop_event.is_set() and not budget_exhausted
                and processed < max_online_queries
                and time.monotonic() < solver_deadline):
@@ -1895,6 +1905,11 @@ class Campaign:
                 command.append(flag)
         environment = os.environ.copy()
         environment["SEMANTIST_V3_RUN_DIR"] = str(self.run_dir)
+        environment["SEMANTIST_ONLINE_SYMBOLIC"] = "1" if (
+            not ablations.get("no_symbolic")
+            and not ablations.get("symbolic_initial_only")
+            and int(self.config.get("online_symbolic_max_queries", 0)) > 0
+        ) else "0"
         environment.pop("SEMANTIST_ONLINE_DEADLINE_NS", None)
         if self.config.get("online_budget_from_start"):
             environment["SEMANTIST_ONLINE_DEADLINE_NS"] = str(int(self.deadline * 1_000_000_000))
@@ -1949,6 +1964,8 @@ class Campaign:
         engine_summary_path = self.run_dir / "metrics" / "summary.json"
         engine_archive_path = self.run_dir / "metrics" / "engine-summary.json"
         pending_path = self.run_dir / "metrics" / "engine-pending.txt"
+        engine_stderr_path = self.run_dir / "metrics" / "engine-stderr.log"
+        engine_stderr_path.parent.mkdir(parents=True, exist_ok=True)
         try:
             engine_summary_path.unlink(missing_ok=True)
             engine_archive_path.unlink(missing_ok=True)
@@ -1956,14 +1973,15 @@ class Campaign:
         except OSError as error:
             raise RuntimeError(f"could not clear prior engine summary: {error}") from error
         try:
-            process = subprocess.Popen(
-                command,
-                env=environment,
-                start_new_session=True,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-            )
+            with engine_stderr_path.open("wb") as engine_stderr:
+                process = subprocess.Popen(
+                    command,
+                    env=environment,
+                    start_new_session=True,
+                    stdout=subprocess.PIPE,
+                    stderr=engine_stderr,
+                    text=True,
+                )
         except OSError as error:
             # A missing or non-executable engine is a campaign failure.
             self.metrics.event("engine_finished", returncode=127,
@@ -1974,7 +1992,9 @@ class Campaign:
         self._engine_stop_event = online_stop
         solver_thread = None
         solver_ablations = self.config.get("ablations", {})
-        if not solver_ablations.get("no_symbolic") and not solver_ablations.get("symbolic_initial_only"):
+        if (not solver_ablations.get("no_symbolic")
+                and not solver_ablations.get("symbolic_initial_only")
+                and int(self.config.get("online_symbolic_max_queries", 0)) > 0):
             def solver_worker() -> None:
                 try:
                     self._run_live_prefix_solver(online_stop)
@@ -2024,7 +2044,14 @@ class Campaign:
         if completed.stdout:
             print(completed.stdout, end="")
         if completed.stderr:
-            print(completed.stderr, end="", file=sys.stderr)
+            print(completed.stderr[:4096], end="", file=sys.stderr)
+        stderr_bytes = engine_stderr_path.stat().st_size
+        if stderr_bytes:
+            with engine_stderr_path.open("rb") as engine_stderr:
+                preview = engine_stderr.read(4096).decode("utf-8", errors="replace")
+            print(f"Native engine stderr ({stderr_bytes} bytes) saved to {engine_stderr_path}",
+                  file=sys.stderr)
+            print(preview, end="\n" if not preview.endswith("\n") else "", file=sys.stderr)
         self.metrics.event(
             "engine_finished",
             returncode=completed.returncode,

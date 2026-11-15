@@ -88,6 +88,9 @@ def test_persistent_array_boundary_prefixes_follow_types_bounds_and_names():
         }
         update_reads = {f"VARIANT.{state}": {f"VARIANT.{state}", f"VARIANT.{limit}"}}
         prefixes = _planned_prefixes(abi, task, [], state_update_reads=update_reads)
+        assert any(len(prefix) == upper + 5 and prefix[1][gate] == "1"
+                   and all(frame[gate] == "0" for frame in prefix[2:])
+                   for prefix in prefixes)
         assert any(len(prefix) == upper + 5 and all(
             frame[limit] == str(upper + 1) and frame[unrelated] == "0"
             and frame[gate] == "1"
@@ -98,6 +101,46 @@ def test_persistent_array_boundary_prefixes_follow_types_bounds_and_names():
         task["temporal_requirements"] = []
         assert not any(len(prefix) == upper + 5 for prefix in _planned_prefixes(
             abi, task, [], state_update_reads=update_reads))
+
+
+def test_array_boundary_prefix_pulses_state_initializer_before_advancing():
+    abi = {"frame_fields": [
+        {"name": "PROG", "spec": {"kind": "array", "count": 64}},
+        {"name": "SMAX", "spec": {"kind": "scalar", "name": "INT", "size": 2}},
+        {"name": "START", "spec": {"kind": "scalar", "name": "BOOL", "size": 1}},
+        {"name": "RST", "spec": {"kind": "scalar", "name": "BOOL", "size": 1}},
+    ]}
+    task = {
+        "terminal_hazard": "array_access",
+        "terminal_goal_expression": {"kind": {"kind": "array_index"}, "operands": [
+            {"kind": {"kind": "member_access", "member": "PROG"}},
+            {"kind": {"kind": "member_access", "member": "STATE"},
+             "reads": ["SEQUENCE_64.STATE"], "type_name": "INT"},
+        ]},
+        "temporal_requirements": [{"persistent_symbols": ["SEQUENCE_64.STATE"]}],
+        "data_dependencies": [{"symbol": f"SEQUENCE_64.{name}"}
+                              for name in ("PROG", "SMAX", "START", "RST")],
+        "controllable_seed_fields": [
+            {"seed_field": "PROG", "symbol": "SEQUENCE_64.PROG", "role": "input",
+             "type": {"kind": "array", "dimensions": [{"lower": 0, "upper": 63}]}},
+            {"seed_field": "SMAX", "symbol": "SEQUENCE_64.SMAX", "role": "input",
+             "type_name": "INT"},
+            {"seed_field": "START", "symbol": "SEQUENCE_64.START", "role": "input",
+             "type_name": "BOOL"},
+            {"seed_field": "RST", "symbol": "SEQUENCE_64.RST", "role": "input",
+             "type_name": "BOOL"},
+        ],
+    }
+    condition = {"lhs": {"field": "RST"}, "op": "=", "rhs": {"const": 0}}
+    prefixes = _planned_prefixes(
+        abi, task, [condition],
+        state_update_reads={"SEQUENCE_64.STATE": {"SEQUENCE_64.STATE", "SEQUENCE_64.SMAX"}})
+    long_prefix = next(prefix for prefix in prefixes if len(prefix) == 68)
+    assert long_prefix[0]["START"] == "0"
+    assert long_prefix[1]["START"] == "1"
+    assert all(frame["START"] == "0" for frame in long_prefix[2:])
+    assert all(frame["RST"] == "0" for frame in long_prefix)
+    assert all(frame["SMAX"] == "64" for frame in long_prefix[1:])
 
 
 def test_goal_tasks_emit_only_runtime_consumed_prefixes():
@@ -222,6 +265,32 @@ def test_inout_only_model_build_keeps_backing_storage_controllable(tmp_path):
     assert parsed.shared == {"Counter": "7"}
     assert [frame.values["Counter"] for frame in parsed.frames] == ["65535", "0"]
     assert [frame.dt_ns for frame in parsed.frames] == [10, 25]
+
+
+def test_constant_shared_input_stays_out_of_frame_records(tmp_path):
+    spec = {"kind": "scalar", "name": "INT", "size": 2, "c_type": "int16_t"}
+    abi = {
+        "frame_fields": [{"name": "Step", "block_kind": "VAR_INPUT", "spec": spec}],
+        "shared_fields": [
+            {"name": "T_FILTER", "block_kind": "VAR_INPUT", "constant": True, "spec": spec},
+            {"name": "Counter", "block_kind": "VAR_IN_OUT", "constant": False, "spec": spec},
+        ],
+    }
+    model = TargetModel(
+        run_dir=tmp_path, bundle=tmp_path, function="FB", abi=abi, layout={},
+        tasks={}, runtime_index={}, stg_model={}, stg_types={}, literals=set(),
+        fields=[InputField(name, spec) for name in ("Step", "T_FILTER", "Counter")],
+    )
+    testcase = model.build([
+        {"Step": "1", "T_FILTER": "9", "Counter": "3"},
+        {"Step": "2", "Counter": "4"},
+    ])
+    parsed = parse_testcase(testcase, _AbiLike(model))
+    assert parsed.shared == {"T_FILTER": "9", "Counter": "3"}
+    assert "T_FILTER" not in parsed.frames[0].values
+    assert [frame.values["Counter"] for frame in parsed.frames] == ["3", "4"]
+    assert b"T_FILTER,INT,9\n" in testcase
+    assert b"0.T_FILTER" not in testcase
 
 
 def test_input_field_string_values_respect_declared_capacity():
