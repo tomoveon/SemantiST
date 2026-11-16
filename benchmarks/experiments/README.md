@@ -1,41 +1,50 @@
 # Experiment runner
 
-This runner declares five comparisons: overall effectiveness, three core
-ablations, scan-cycle guidance, budget sensitivity, and case/cost analysis. The
+This runner covers overall effectiveness, core ablations, scan-cycle guidance,
+budget sensitivity, and case/cost analysis. The
 last item reuses the other runs. The 20-target subset in
 `selection.json` was chosen from the OSCAT manifest by POU kind and manifest
-order, before search results. The unique matrix has 3,500 search jobs: 3,300 at
+order, before search results. The unique matrix has 3,000 search jobs: 2,800 at
 300 seconds and 200 at 600 seconds. The formal `overall` main experiment is
 1,500 of those jobs (100 targets x 3 tools x 5 seeds, all at 300 seconds).
 A job reused by several comparisons runs
 only once.
 
-The runner defaults to a dry run. Build the combined image once:
+The runner defaults to a dry run. Rebuild the base image from the current
+source before running either formal launcher:
 
 ```bash
-podman build --no-cache --format docker -f benchmarks/experiments/Containerfile -t semantist:experiment .
+podman build --format docker -f Dockerfile -t localhost/semantist:exp1 .
 ```
 
+The formal launchers build their combined experiment images from this base.
+
 For a preliminary core-ablation check, run `bash benchmarks/experiments/run_ablation_quick.sh`.
-It prepares 100 targets once and runs `full`, `no_llm`, `no_klee_seed`, and
-`no_stg` with seed 0 at 300 seconds each (400 trials). The four groups
-run concurrently on physical CPU IDs 0-7, 8-15, 16-23, and 24-31, respectively.
-Each group runs four two-core trials at a time. The script checks that all 32
+It prepares 100 targets once and runs `full`, `no_llm`, and `no_stg`
+with seed 0 at 300 seconds each (300 trials). The three groups
+run concurrently on physical CPU IDs 0-7, 8-15, and 16-23, respectively.
+Each group runs four two-core trials at a time. The script checks that all 24
 CPU IDs are available and refer to distinct physical cores, then writes one
-summary after all four groups finish. This single-seed check is not the formal
-five-seed ablation result. Keep heavy host work off CPUs 0-31 and sibling
-threads 64-95 during the run.
+summary after all three groups finish. This single-seed check is not the formal
+five-seed ablation result. Keep heavy host work off CPUs 0-23 and sibling
+threads 64-87 during the run.
 
 For the full core ablation, run `bash benchmarks/experiments/run_ablation_full.sh`.
-It prepares 100 targets, then runs five seeds for each of four configurations
-(2,000 trials, 300 online seconds each). The groups run concurrently on
-physical CPU IDs 0-9, 10-19, 20-29, and 30-39, with five two-core trials
-per group. Rebuild `semantist:experiment` from the current source before
-running; the script uses `localhost/semantist:experiment` by default. Set
-`SEMANTIST_ABLATION_IMAGE` to use another freshly built image.
-The groups are `full`, `no_llm`, `no_klee_seed`, and `no_stg`, in that CPU order.
+It prepares 100 targets, then runs five seeds for each of three configurations
+(1,500 trials, 300 online seconds each). The groups run concurrently on
+physical CPU IDs 0-9, 10-19, and 20-29, with five two-core trials
+per group. The script builds a fresh combined image for each new experiment
+root and saves the build output in `image-build.log`. Its default image tag
+uses the experiment root name; `SEMANTIST_ABLATION_IMAGE` overrides that tag.
+When resuming with `SEMANTIST_ABLATION_RESUME=1`, use the same root and image
+tag. The script reuses the existing image without rebuilding it.
+The groups are `full`, `no_llm`, and `no_stg`, in that CPU order.
 Use a new experiment root: older roots retain their original configuration names
 and results.
+
+The `overall` comparison runs SemantiST `full` beside ICSQuartz and AFL++.
+Its SemantiST preparation and online search use the same non-symbolic path as
+the core-ablation `full` group.
 
 Before each frozen LLM plan, preparation retrieves target-specific chunks
 from the three OSCAT PDF manuals through a page-addressed SQLite FTS5 index.
@@ -49,14 +58,11 @@ The second LLM phase receives the rules, cited excerpts, helper semantics,
 ABI domains and STG tasks, then plans tests against the checked binary.
 It orders property and STG risks alternately and keeps revising while
 either class has no target-specific progress, subject to the planning budget.
-`no_llm` uses the base binary; the other configurations share the checked
-binary and frozen plan. The two LLM phases are removed together by `no_llm`;
-that ablation cannot attribute their individual contributions. It also does not
-import the frozen plan's offline KLEE seeds. `no_klee_seed`
-uses the same frozen LLM plan and checked binary as `full`, but excludes only
-the `offline-solver-*.seed` files from its initial corpus. The base and LLM
-seeds remain. Its shared preparation still generates those files, so this group
-measures the effect of importing solver seeds, not the cost of generating them.
+`no_llm` uses the base binary and excludes both LLM phases, their generated
+properties and their test plans. That ablation cannot attribute the two LLM
+phases' individual contributions. `full` and `no_stg` share the checked
+binary and frozen LLM plan. No configuration builds or runs symbolic execution
+or imports offline solver seeds.
 `no_stg` disables native STG guidance while retaining the same frozen LLM plan;
 the plan may still contain STG-derived tasks.
 Generated property violations count as findings and are also identified as
@@ -72,7 +78,7 @@ Component roles are separate: retrieval supplies external behavioral evidence;
 the first LLM phase defines observable requirements and the C checker detects
 their violation; STG extracts structural hazards and state dependencies; the
 second LLM phase turns both kinds of targets into concrete scan sequences;
-Offline KLEE solves narrower constraints during preparation; virtual time and
+native semantic feedback directs mutation; virtual time and
 prefix snapshots make repeated multi-scan execution controllable and cheaper.
 Only runtime evidence followed by cold replay establishes a finding.
 
@@ -82,7 +88,7 @@ confirmed SemantiST findings across all five `overall/full/300s` trials in
 `overall-20261110T111746`. The script verifies this selection against that
 result, then prepares and runs one `seed=0`, 100-second SemantiST trial per
 target in a new `artifacts/experiments/improvement-*` root. The `improved`
-configuration keeps LLM planning and offline KLEE seeds.
+configuration keeps the two LLM phases and native STG guidance, without KLEE.
 Four concurrent trials use eight distinct physical cores. This is
 an exploratory development run, not a matched overall comparison. The script
 also writes `candidate_recheck.json` after independently replaying saved
@@ -194,7 +200,7 @@ host launcher also uses `taskset`. Podman applies a two-CPU quota and an 8 GiB
 memory limit without requiring a delegated `cpuset` cgroup controller. Search containers
 have separate network namespaces and see the experiment root read-only; only
 their own run directory parent is mounted writable. Each trial has its own
-corpus, solver files, logs, result directory and random seed. One LLM plan is
+corpus, logs, result directory and random seed. One LLM plan is
 generated and frozen per target, then reused by its five SemantiST trials.
 AFL++'s two processes synchronize only inside one trial;
 the five repetitions never exchange their new corpus entries. ICSQuartz's
@@ -212,7 +218,7 @@ concurrently; execute `summary` after all three have exited.
 
 `compiler/harness/common.py` generates the Common PLC Harness from the target
 ABI and LLVM layout. `compiler/harness/semantist_adapter.py` is the SemantiST
-Sequence Adapter: it is the only place that converts LLM/KLEE frame plans and
+Sequence Adapter: it converts LLM frame plans and
 `0.field` sequences to raw records for a SemantiST-owned execution. The
 baseline adapters do not import it.
 
@@ -316,7 +322,7 @@ their count separately; the raw campaign report remains available. Each
 finding's `first_candidate_online_s` is the primary time metric. Only candidates
 created inside 300 seconds and confirmed by post-run native replay contribute
 to the primary discovery rate. `preparation_costs_s` separates common build,
-baseline adapter build, LLM planning, offline KLEE and planning review.
+baseline adapter build, LLM planning and planning review.
 `first_candidate_end_to_end_s` adds an amortized preparation share: common
 build/15 across all tools and seeds, plus tool-specific adapter or SemantiST
 plan costs/5, to the online candidate time. The unamortized alternative is
@@ -325,7 +331,7 @@ and image installation remain separate, not part of either candidate time.
 
 `summary.json` reports every planned run, including unsupported and failed
 ones. It counts build and LLM planning costs once per target, and separately
-reports offline KLEE, planning review, online/review time, CPU, memory,
+reports planning review, online/review time, CPU, memory,
 throughput and feedback events. `runs_with_confirmed` and discovery rates
 include either ordinary or silent findings; `ordinary_runs_with_confirmed` and
 `silent_runs_with_confirmed` show each class separately. Old trial result

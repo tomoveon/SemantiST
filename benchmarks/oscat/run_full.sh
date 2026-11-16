@@ -26,7 +26,7 @@ ARGS=(
   --benchmark-manifest "$ROOT/benchmarks/oscat/manifest.json"
   --time-per-target "$TIME_PER_TARGET"
   --build-overhead "$BUILD_OVERHEAD"
-  --switch=--full-hybrid-duration
+  --switch=--full-fuzz-duration
   --out "$OUT"
 )
 if [[ -e "$OUT/batch-summary.json" ]]; then

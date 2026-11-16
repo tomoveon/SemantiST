@@ -21,7 +21,6 @@ BUILD_INPUT_DIRS = ("compiler", "fuzzer/engine", "fuzzer/llm", "fuzzer/pipeline"
                     "fuzzer/runtime", "fuzzer/semantic", "fuzzer/stages", "fuzzer/scheduler")
 BUILD_INPUT_SUFFIXES = {".py", ".rs", ".c", ".h", ".sh", ".st", ".json", ".toml"}
 BUILD_CONFIGURATION = {"engine": "rust-v3", "instrumentation": "stg-ir", "profile": "release"}
-OFFLINE_SOLVER_SEED_PREFIX = "offline-solver-"
 
 
 def build_input_stats(target: dict) -> dict[str, list[int]]:
@@ -104,13 +103,15 @@ def prepare_build(root: Path, target: dict, *, timeout_s: int = 86400) -> Path:
     source = ROOT / target.get("normalized_file", target["st_file"])
     command = [sys.executable, "-m", "fuzzer.pipeline.core", "--st-file", str(source),
                "--function", target["function"], "--run-dir", str(staging / "run"),
-               "--build-timeout", str(timeout_s), "--build-only", "--skip-report"]
+               "--build-timeout", str(timeout_s), "--build-only", "--skip-report",
+               "--no-symbolic"]
     if target.get("compatibility_manifest"):
         command.extend(["--compatibility-manifest",
                         str(ROOT / target["compatibility_manifest"])])
     env = os.environ.copy()
     env["SEMANTIST_ARTIFACT_DIR"] = str(staging / "artifacts")
     env["SEMANTIST_BUILD_COMMON"] = "1"
+    env["SEMANTIST_SYMBOLIC"] = "0"
     started = time.monotonic()
     with (staging / "build.log").open("w", encoding="utf-8") as log:
         result = subprocess.run(command, cwd=ROOT, env=env, stdout=log,
@@ -175,7 +176,6 @@ def prepare_build(root: Path, target: dict, *, timeout_s: int = 86400) -> Path:
             "python": sys.version.split()[0],
             "rustc": _version("rustc"),
             "clang": _version("clang"),
-            "klee": _version("klee"),
             "rusty": _version(os.environ.get("RUSTY_COMPILER", "/opt/rusty-semantic/target/release/plc")),
         },
         "image": os.environ.get("SEMANTIST_EXPERIMENT_IMAGE", "unknown"),
@@ -291,7 +291,7 @@ def prepare_plan(root: Path, target: dict, *, timeout_s: int | None = None,
     checker_seconds = round(time.monotonic() - checker_started, 3)
     config = {
         "engine": "rust", "contract_id": _contract_id(staging),
-        "ablations": {"llm": True}, "llm_max_calls": max_calls,
+        "ablations": {"llm": True, "no_symbolic": True}, "llm_max_calls": max_calls,
         "llm_plan_rounds": 5, "llm_plan_batch_size": 3,
         "llm_plan_token_budget": token_budget,
         "llm_strict_planning": True,
@@ -326,15 +326,8 @@ def prepare_plan(root: Path, target: dict, *, timeout_s: int | None = None,
     planning_seconds = round(time.monotonic() - started, 3)
     if campaign.metrics.summary().get("llm_calls", 0) < 1:
         raise RuntimeError(f"{target['id']} has no real LLM planning call")
-    offline_started = time.monotonic()
-    campaign.max_evaluations = 2
-    campaign.symbolic_startup_deadline = min(planning_deadline, offline_started + 20.0)
-    campaign.run_symbolic_startup()
-    offline_solver_seconds = round(time.monotonic() - offline_started, 3)
     seeds = staging / "unified-corpus" / "seeds"
     seeds.mkdir(parents=True, exist_ok=True)
-    for index, path in enumerate(sorted((staging / "solver" / "reinject").glob("*.seed")), start=1):
-        shutil.copy2(path, seeds / f"{OFFLINE_SOLVER_SEED_PREFIX}{index:04}.seed")
     campaign.deadline = time.monotonic() + 60
     review_started = time.monotonic()
     campaign._run_confirmation()
@@ -347,19 +340,12 @@ def prepare_plan(root: Path, target: dict, *, timeout_s: int | None = None,
         "target_id": target["id"],
         "plan_id": f"{target['id']}-frozen-plan",
         "summary": campaign.llm_planning_summary,
-        "symbolic_suggestions": campaign.llm_symbolic_suggestions,
-        "solver_hints": campaign.llm_solver_hints,
         "planning_seconds": planning_seconds,
         "oracle_generation_seconds": oracle_seconds,
         "checker_build_seconds": checker_seconds,
         "oracle_generation": oracle_summary,
         "checked_binary": ("checked-build/fuzz_target" if oracle_summary["properties"] else None),
         "planning_retried": planning_retried,
-        "offline_solver_seconds": offline_solver_seconds,
-        "offline_solver_results": [
-            {key: value for key, value in result.items() if key != "candidate_file"}
-            for result in campaign.symbolic_results
-        ],
         "planning_review_seconds": planning_review_seconds,
         "tokens": campaign.metrics.summary().get("llm_tokens", 0),
         "calls": campaign.metrics.summary().get("llm_calls", 0),

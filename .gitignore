@@ -17,6 +17,7 @@ htmlcov/
 
 # Local research and design notes; runtime prompts live in source code.
 /docs/*
+/paper/*
 
 # Local environment/config
 .env

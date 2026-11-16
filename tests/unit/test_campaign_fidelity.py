@@ -35,8 +35,12 @@ def test_online_klee_is_opt_in_for_pipeline_cli(monkeypatch):
                "--run-dir", "run"]
     monkeypatch.setattr(sys, "argv", command)
     assert parse_args().online_symbolic_max_queries == 0
+    assert parse_args().no_symbolic is True
     monkeypatch.setattr(sys, "argv", [*command, "--online-symbolic-max-queries", "4"])
     assert parse_args().online_symbolic_max_queries == 4
+    assert parse_args().no_symbolic is True
+    monkeypatch.setattr(sys, "argv", [*command, "--symbolic"])
+    assert parse_args().no_symbolic is False
 
 
 def test_startup_witnesses_defer_confirmation_until_review(tmp_path: Path) -> None:
@@ -245,7 +249,7 @@ def test_approximate_confirmed_finding_without_solver_scope_is_counted_approxima
     }
 
 
-def test_no_symbolic_ablation_is_visible_in_report(tmp_path: Path) -> None:
+def test_disabled_symbolic_phase_is_visible_in_report(tmp_path: Path) -> None:
     campaign = object.__new__(Campaign)
     campaign.run_dir = tmp_path
     campaign.function = "F"
@@ -262,8 +266,8 @@ def test_no_symbolic_ablation_is_visible_in_report(tmp_path: Path) -> None:
     assert report["execution_status"] == {
         "build": "completed",
         "native": "completed",
-        "symbolic": "UNSUPPORTED",
-        "symbolic_reason": "disabled_by_no_symbolic_ablation",
+        "symbolic": "NOT_RUN",
+        "symbolic_reason": "disabled",
     }
 
 
@@ -446,7 +450,7 @@ def test_live_prefix_monitor_submits_cold_prefix_query(tmp_path: Path, trigger: 
     campaign.run_dir = tmp_path
     campaign.bundle = bundle
     campaign.target_binary = tmp_path / "target"
-    campaign.config = {"ablations": {}, "scan_period_ns": 99,
+    campaign.config = {"ablations": {"no_symbolic": False}, "scan_period_ns": 99,
                        "online_symbolic_warmup_s": 0.05,
                        "online_symbolic_max_queries": 4}
     campaign.max_evaluations = 1
@@ -497,7 +501,7 @@ def test_live_solver_ignores_unqualified_prefix_index(tmp_path: Path) -> None:
     campaign = object.__new__(Campaign)
     campaign.run_dir = tmp_path
     campaign.bundle = bundle
-    campaign.config = {"ablations": {}, "online_symbolic_max_queries": 4}
+    campaign.config = {"ablations": {"no_symbolic": False}, "online_symbolic_max_queries": 4}
     campaign.max_evaluations = 1
     campaign.engine_deadline = time.monotonic() + 30
     campaign.metrics = _Metrics()
@@ -540,7 +544,7 @@ def test_live_prefix_dedup_is_per_task(tmp_path: Path) -> None:
     campaign.run_dir = tmp_path
     campaign.bundle = bundle
     campaign.target_binary = tmp_path / "target"
-    campaign.config = {"ablations": {}, "online_symbolic_max_queries": 4}
+    campaign.config = {"ablations": {"no_symbolic": False}, "online_symbolic_max_queries": 4}
     campaign.max_evaluations = 2
     campaign.engine_deadline = time.monotonic() + 30
     campaign.deadline = campaign.engine_deadline
@@ -952,6 +956,44 @@ def test_full_hybrid_duration_uses_campaign_remainder_without_iteration_cap(
     assert 60 < observed["guard_s"] < 71
     assert campaign.phase_times_s["online_search"] < 10
     assert campaign.phase_times_s["engine_postdeadline"] == 0
+
+
+def test_prepared_full_fuzz_duration_uses_online_remainder_without_symbolic(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    campaign = _engine_campaign(tmp_path)
+    campaign.time_budget_s = 300
+    campaign.deadline = time.monotonic() + 10
+    campaign.config["online_budget_from_start"] = True
+    campaign.config["full_fuzz_duration"] = True
+    campaign.run_symbolic_startup = lambda: pytest.fail("symbolic startup must stay disabled")
+    campaign.metrics = Metrics(tmp_path)
+    campaign._run_confirmation = lambda: None
+    campaign._write_report = lambda: None
+    observed = {}
+
+    class Completed:
+        returncode = 0
+
+        def communicate(self, timeout):
+            observed["guard_s"] = timeout
+            (tmp_path / "metrics" / "summary.json").write_text(
+                '{"executions": 1, "scans": 1, "candidates": 0}', encoding="utf-8")
+            return "", ""
+
+    def start(command, **kwargs):
+        observed["command"] = command
+        observed["online_symbolic"] = kwargs["env"]["SEMANTIST_ONLINE_SYMBOLIC"]
+        return Completed()
+
+    monkeypatch.setattr(subprocess, "Popen", start)
+    campaign.run_rust_engine()
+    command = observed["command"]
+    engine_s = int(command[command.index("--v3-time-budget-ms") + 1]) / 1000
+    assert 9 < engine_s <= 10
+    assert "--v3-full-duration" in command
+    assert "--fuzz-iterations" not in command
+    assert observed["online_symbolic"] == "0"
 
 
 def test_native_probe_launch_failure_is_a_failed_observation(tmp_path: Path) -> None:

@@ -52,7 +52,6 @@ def _preparation_costs(root: Path, entries: list[tuple[Job, dict]],
     planning = []
     oracle_generation = []
     checker_build = []
-    offline_klee = []
     planning_review = []
     tokens = []
     for target_id in targets:
@@ -70,7 +69,6 @@ def _preparation_costs(root: Path, entries: list[tuple[Job, dict]],
                 planning.append(plan.get("planning_seconds"))
                 oracle_generation.append(plan.get("oracle_generation_seconds"))
                 checker_build.append(plan.get("checker_build_seconds"))
-                offline_klee.append(plan.get("offline_solver_seconds"))
                 planning_review.append(plan.get("planning_review_seconds"))
                 tokens.append((plan.get("tokens", 0) or 0) +
                               ((plan.get("oracle_generation") or {}).get("tokens", 0) or 0))
@@ -87,7 +85,6 @@ def _preparation_costs(root: Path, entries: list[tuple[Job, dict]],
         "unique_llm_planning_seconds": total(planning, len(targets)) if llm else 0,
         "unique_oracle_generation_seconds": total(oracle_generation, len(targets)) if llm else 0,
         "unique_checker_build_seconds": total(checker_build, len(targets)) if llm else 0,
-        "unique_offline_klee_seconds": total(offline_klee, len(targets)) if llm else 0,
         "unique_llm_planning_review_seconds": total(planning_review, len(targets)) if llm else 0,
         "unique_llm_tokens": total(tokens, len(targets)) if llm else 0,
     }
@@ -246,9 +243,6 @@ def summarize(root: Path, jobs: list[Job]) -> dict:
             "median_review_seconds": _median(review_times),
             "median_scans_per_second": _median(throughput),
             "median_executions_per_second": _median(execution_rates),
-            "feedback_enqueued": sum(result.get("feedback", {}).get("enqueued", 0) for _, result in supported),
-            "feedback_executed": sum(result.get("feedback", {}).get("executed", 0) for _, result in supported),
-            "feedback_retained": sum(result.get("feedback", {}).get("retained", 0) for _, result in supported),
             "native_edge_novelty": sum(result.get("feedback", {}).get("native_edges", 0)
                                         for _, result in supported),
             "state_progress": sum(result.get("feedback", {}).get("state_progress", 0)

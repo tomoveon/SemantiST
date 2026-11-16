@@ -424,11 +424,13 @@ def build_contract(
         support_status = "approximate"
     if symbolic != "supported" and support_status in {"semantic", "approximate"}:
         support_status = "native_only"
-    symbolic_manifest = abi_path.parent / "klee" / "manifest.json"
-    try:
-        symbolic_model = json.loads(symbolic_manifest.read_text(encoding="utf-8"))
-    except (OSError, UnicodeError, json.JSONDecodeError):
-        symbolic_model = {}
+    symbolic_model = {}
+    if symbolic == "supported":
+        symbolic_manifest = abi_path.parent / "klee" / "manifest.json"
+        try:
+            symbolic_model = json.loads(symbolic_manifest.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, json.JSONDecodeError):
+            pass
     model_scope = {"symbolic_status": symbolic,
                    "symbolic_reason": symbolic_reason,
                    "compatibility": compatibility.get("model_scope", {})
@@ -481,12 +483,14 @@ def build_contract(
             "read_semantics": "constant_within_scan",
             "timer_semantics": timer_semantics,
         },
-        "numeric": {"integer_overflow": "wrap_explored_not_defect", "float_in_symbolic": "raw_abi_bytes"},
+        "numeric": {"integer_overflow": "wrap_explored_not_defect",
+                    **({"float_in_symbolic": "raw_abi_bytes"} if symbolic == "supported" else {})},
         "libraries": [
             {
                 "name": "iec61131std",
                 "implementation": "rust_stdlib_vclock",
-                "symbolic_model": "compiler/symbolic/models/stdlib.c",
+                **({"symbolic_model": "compiler/symbolic/models/stdlib.c"}
+                   if symbolic == "supported" else {}),
             }
         ],
         "oracles": [

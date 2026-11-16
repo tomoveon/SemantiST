@@ -17,15 +17,15 @@ from fuzzer.experiments.matrix import Job, load_targets, make_matrix
 from fuzzer.experiments.summary import summarize
 
 
-def test_matrix_reuses_runs_across_the_six_comparisons():
+def test_matrix_reuses_runs_across_comparisons():
     jobs = make_matrix()
-    assert len(jobs) == 3500
-    assert sum(job.online_seconds == 300 for job in jobs) == 3300
+    assert len(jobs) == 3000
+    assert sum(job.online_seconds == 300 for job in jobs) == 2800
     assert sum(job.online_seconds == 600 for job in jobs) == 200
     assert sum("overall" in job.experiments and "core_ablation" in job.experiments
                for job in jobs) == 500
     assert {job.configuration for job in jobs if "core_ablation" in job.experiments} == {
-        "full", "no_llm", "no_klee_seed", "no_stg"}
+        "full", "no_llm", "no_stg"}
     _, focus = load_targets()
     assert len(focus) == 20
     assert {item["kind"] for item in focus} == {"FUNCTION_BLOCK"}
@@ -51,7 +51,7 @@ def test_deferred_run_leaves_shared_summary_for_explicit_command(tmp_path, monke
     assert not (tmp_path / "summary.json").exists()
 
 
-def test_frozen_plan_seeds_are_imported_without_importing_prep_findings(tmp_path, monkeypatch):
+def test_llm_plan_seeds_are_imported_without_solver_seeds_or_prep_findings(tmp_path, monkeypatch):
     target = next(item for item in load_targets()[0] if item["id"] == "oscat_basic_inc2")
     build = build_path(tmp_path, target["id"])
     (build / "build").mkdir(parents=True)
@@ -62,6 +62,7 @@ def test_frozen_plan_seeds_are_imported_without_importing_prep_findings(tmp_path
     base_seeds = build / "template" / "unified-corpus" / "seeds"
     base_seeds.mkdir(parents=True)
     (base_seeds / "seed-00000001.seed").write_text("0.X,INT,1\n")
+    (base_seeds / "offline-solver-0002.seed").write_text("0.X,INT,4\n")
     write_json(build / "template" / "bundle" / "execution-contract.json",
                {"contract_id": "frozen-contract"})
     write_json(build / "build.json", {"target": target,
@@ -89,25 +90,36 @@ def test_frozen_plan_seeds_are_imported_without_importing_prep_findings(tmp_path
         def __init__(self, run_dir: Path, _bundle: Path, _binary: Path, **kwargs):
             self.run_dir = run_dir
             self.phase_times_s = {"online_search": 5.0, "result_review": 0.1}
-            assert kwargs["config"]["prepared_llm"]["plan_id"] == "fixed-plan"
-            assert kwargs["config"]["ablations"]["no_symbolic"] is True
+            config = kwargs["config"]
+            assert config["ablations"]["no_symbolic"] is True
+            assert config["mode"] == "semantic_guided_fuzzing"
+            assert config["full_fuzz_duration"] is True
+            assert "full_hybrid_duration" not in config
+            if config["ablations"]["llm"]:
+                assert config["prepared_llm"] == {
+                    "plan_id": "fixed-plan",
+                    "summary": {"status": "useful", "native_valid_plans": 1},
+                }
+                assert "generated_oracle_file" in config
+            else:
+                assert config["prepared_llm"] is None
+                assert "generated_oracle_file" not in config
             seeds = run_dir / "unified-corpus" / "seeds"
             assert (seeds / "seed-00000001.seed").read_text() == "0.X,INT,1\n"
-            assert (seeds / "llm-plan-0001.seed").read_text() == "0.X,INT,2\n"
-            assert (seeds / "offline-solver-0001.seed").exists() == (
-                not kwargs["config"]["ablations"].get("no_klee_seed", False))
-            assert json.loads((run_dir / "bundle" / "goal-tasks.json").read_text())["tasks"][0][
-                "task_id"] == "property:range"
+            assert (seeds / "llm-plan-0001.seed").exists() == config["ablations"]["llm"]
+            assert not list(seeds.glob("offline-solver-*.seed"))
+            if config["ablations"]["llm"]:
+                assert json.loads((run_dir / "bundle" / "goal-tasks.json").read_text())["tasks"][0][
+                    "task_id"] == "property:range"
             assert not (run_dir / "findings" / "confirmed").exists()
 
         def run(self):
             write_json(self.run_dir / "report.json", {"findings": [
                 {"first_candidate_s": 20.0, "oracle": "late_candidate",
                  "goal": {"source": {"file": "target.st", "line": 1}}, "finding_id": "late"}],
-                       "online_start_offset_s": 0, "solver_feedback": {"enqueued": 3}})
+                       "online_start_offset_s": 0})
             write_json(self.run_dir / "metrics" / "engine-summary.json",
-                       {"executions": 4, "scans": 4,
-                        "solver_seeds_executed": 2, "solver_seeds_retained": 1})
+                       {"executions": 4, "scans": 4})
 
     monkeypatch.setattr(worker, "Campaign", FakeCampaign)
     job = Job(target, "semantist", "full", 0, 5, ["overall"])
@@ -117,10 +129,14 @@ def test_frozen_plan_seeds_are_imported_without_importing_prep_findings(tmp_path
     assert result["confirmed"] == 0
     assert result["excluded_outside_online_findings"] == 1
     assert result["llm_tokens"] == 200
-    assert {key: result["feedback"][key] for key in ("enqueued", "executed", "retained")} == {
-        "enqueued": 3, "executed": 2, "retained": 1}
-    no_klee_seed = Job(target, "semantist", "no_klee_seed", 0, 5, ["core_ablation"])
-    assert worker.run_job(tmp_path, no_klee_seed)["status"] == "completed"
+    assert "enqueued" not in result["feedback"]
+    no_stg = Job(target, "semantist", "no_stg", 0, 5, ["core_ablation"])
+    assert worker.run_job(tmp_path, no_stg)["status"] == "completed"
+    no_llm = Job(target, "semantist", "no_llm", 0, 5, ["core_ablation"])
+    without_llm = worker.run_job(tmp_path, no_llm)
+    assert without_llm["status"] == "completed"
+    assert without_llm["llm_tokens"] == 0
+    assert without_llm["llm_plan_id"] is None
 
 
 def test_semantist_mutation_mode_reaches_campaign_worker(tmp_path, monkeypatch):
@@ -267,14 +283,14 @@ def test_preparation_costs_are_counted_once_per_target(tmp_path):
             "status": "completed", "supported": True, "confirmed": 0,
             "findings": [], "scans": 100, "executions": 50,
             "phase_times_s": {"online_search": 10.0, "result_review": 1.0},
-            "feedback": {"enqueued": 1, "executed": 1, "retained": 0},
+            "feedback": {"native_edges": 1},
         })
     group = summarize(tmp_path, jobs)["groups"][0]
     assert group["unique_common_build_seconds"] == 12.0
     assert group["unique_llm_planning_seconds"] == 8.0
     assert group["unique_llm_planning_review_seconds"] == 2.0
     assert group["unique_llm_tokens"] == 200
-    assert group["feedback_enqueued"] == 5
+    assert group["native_edge_novelty"] == 5
     assert group["median_scans_per_second"] == 10
     assert group["planning_stage_confirmed_locations"] == 1
     assert group["runs_with_confirmed"] == 0

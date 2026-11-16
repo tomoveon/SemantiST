@@ -314,7 +314,7 @@ impl V3GoalStage {
             no_state_copy,
             no_snapshot,
             no_online_reinjection: std::env::var("SEMANTIST_EXPERIMENT_NO_ONLINE_REINJECTION").as_deref() == Ok("1"),
-            online_symbolic_enabled: std::env::var("SEMANTIST_ONLINE_SYMBOLIC").as_deref() != Ok("0"),
+            online_symbolic_enabled: std::env::var("SEMANTIST_ONLINE_SYMBOLIC").as_deref() == Ok("1"),
             no_stg_guidance,
             no_transition_guidance: std::env::var("SEMANTIST_EXPERIMENT_NO_TRANSITIONS").as_deref() == Ok("1"),
             no_adaptive_reset: std::env::var("SEMANTIST_EXPERIMENT_NO_ADAPTIVE_RESET").as_deref() == Ok("1"),
@@ -2512,6 +2512,7 @@ mod v3_stage_tests {
     #[test]
     fn task_state_transition_retains_a_solver_frontier() {
         let mut stage = stage(false, false);
+        stage.online_symbolic_enabled = true;
         stage.bundle.tasks.tasks = vec![serde_json::from_value(serde_json::json!({
             "task_id": "task-state", "goal_class": "defect",
             "goal": {"runtime_id": 5, "kind": "hazard_violation"},
@@ -2697,6 +2698,7 @@ mod v3_stage_tests {
     #[test]
     fn reachable_prefix_is_published_to_klee_queue_with_task_context() {
         let mut stage = stage(false, false);
+        stage.online_symbolic_enabled = true;
         stage.active_task_id = Some("task-array".into());
         stage.task_stagnation.insert("task-array".into(), 7);
         let input = V3Input {
@@ -2718,9 +2720,9 @@ mod v3_stage_tests {
     }
 
     #[test]
-    fn disabled_online_symbolic_keeps_native_prefix_without_klee_queue() {
+    fn default_online_symbolic_keeps_native_prefix_without_klee_queue() {
         let mut stage = stage(false, false);
-        stage.online_symbolic_enabled = false;
+        assert!(!stage.online_symbolic_enabled);
         stage.active_task_id = Some("task-array".into());
         let input = V3Input {
             frames: vec![Frame::new(0, BTreeMap::new(), Some(17))],
@@ -2736,6 +2738,7 @@ mod v3_stage_tests {
     #[test]
     fn matching_native_hazard_reach_queues_only_its_unresolved_task() {
         let mut stage = stage(false, false);
+        stage.online_symbolic_enabled = true;
         stage.bundle.tasks.tasks = vec![serde_json::from_value(serde_json::json!({
             "task_id": "task-reach", "goal_class": "defect",
             "goal": {"runtime_id": 5, "kind": "hazard_violation"},

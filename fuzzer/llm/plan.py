@@ -515,8 +515,7 @@ def validate_plan_batch(
         try:
             if not isinstance(raw, dict):
                 raise PlanRejected("plan is not a JSON object")
-            required = {"plan_id", "task_id", "contract_id", "evidence_refs",
-                        "suggested_symbolic_fields", "actions"}
+            required = {"plan_id", "task_id", "contract_id", "evidence_refs", "actions"}
             missing = required - set(raw)
             if missing:
                 raise PlanRejected(f"missing required plan fields {sorted(missing)}")

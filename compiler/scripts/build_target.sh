@@ -4,9 +4,8 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$ROOT"
 
-# Pipeline builds export one absolute deadline for compile, native link, and
-# symbolic phases. Keep the symbolic child from restarting a full default
-# budget after earlier compilation work has consumed part of it.
+# Pipeline builds export one absolute deadline for compilation and native link.
+# Explicit legacy symbolic builds also share that deadline.
 build_remaining_seconds() {
   if [[ -z "${SEMANTIST_BUILD_DEADLINE_EPOCH_NS:-}" ]]; then
     printf '%s\n' "${SEMANTIST_BUILD_TIME_BUDGET_S:-120}"
@@ -289,11 +288,11 @@ BUNDLE_ARGS=(
 if [[ -n "${SEMANTIST_COMPATIBILITY_MANIFEST:-}" ]]; then
   BUNDLE_ARGS+=(--compatibility-manifest "$SEMANTIST_COMPATIBILITY_MANIFEST")
 fi
-python3 -m compiler.harness.bundle "${BUNDLE_ARGS[@]}"
-
 SYMBOLIC_STATUS="unsupported"
-SYMBOLIC_REASON="not built"
-if [[ "${SEMANTIST_SYMBOLIC:-1}" == "1" ]]; then
+SYMBOLIC_REASON="disabled"
+if [[ "${SEMANTIST_SYMBOLIC:-0}" == "1" ]]; then
+  # The KLEE builder needs the ABI from a first bundle pass.
+  python3 -m compiler.harness.bundle "${BUNDLE_ARGS[@]}"
   KLEE_BUILD_OUT="${SEMANTIST_KLEE_BUILD_OUT:-$BUNDLE_DOC_DIR}"
   SYMBOLIC_TIME_BUDGET="$(build_remaining_seconds)"
   python3 -m compiler.symbolic.build \
@@ -316,9 +315,6 @@ if [[ "${SEMANTIST_SYMBOLIC:-1}" == "1" ]]; then
   fi
 fi
 
-# The first bundle pass supplies abi.json to the KLEE builder. Rewrite the
-# contract afterwards so its capability and contract_id match the actual KLEE
-# result used by the campaign.
 python3 -m compiler.harness.bundle "${BUNDLE_ARGS[@]}" \
   --symbolic "$SYMBOLIC_STATUS" --symbolic-reason "$SYMBOLIC_REASON"
 

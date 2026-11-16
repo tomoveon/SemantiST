@@ -23,15 +23,15 @@ are available under `oscat/oscat/`, check extraction with:
 python3 -m benchmarks.oscat.prepare_targets --check
 ```
 
-The following 600-second batch is a historical single-tool example, not the
-formal 100-target main experiment. Run the complete SemantiST batch with a ten-minute total hybrid-search
-budget per target (plus a separate build allowance):
+The following 600-second batch is a single-tool example, not the formal
+100-target main experiment. Run the complete SemantiST batch with a ten-minute
+native-fuzzing budget per target (plus a separate build allowance):
 
 ```bash
 ./benchmarks/oscat/run_full.sh artifacts/batch/oscat-100-600s
 ```
 
-The second argument overrides the per-target hybrid budget in seconds, for
+The second argument overrides the per-target fuzzing budget in seconds, for
 example `./benchmarks/oscat/run_full.sh artifacts/batch/oscat-trial 60`.
 `SEMANTIST_BENCH_TIME_PER_TARGET` is an equivalent environment override.
 The third argument or `SEMANTIST_BENCH_BUILD_OVERHEAD` changes the separate
@@ -55,15 +55,15 @@ mkdir -p artifacts
 ```
 
 The script uses `semantist-batch`, which invokes SemantiST for each target
-in manifest order. `--full-hybrid-duration` applies the per-target budget to
-startup symbolic queries, native fuzzing, online KLEE queries, and their
-feedback. The native engine runs until the shared deadline, with its own exit
-headroom. Build time has a separate 600-second allowance. Outputs appear
+in manifest order. `--full-fuzz-duration` applies the per-target budget to
+native fuzzing and its feedback. The native engine runs until the shared
+deadline, with its own exit headroom. Build time has a separate 600-second
+allowance. Outputs appear
 under the chosen output directory at `<id>/buggy/`; the batch updates
 `batch-summary.json` and `batch-summary.md` after every target. Run the same
 command again to resume completed entries. Use a new output directory for a
 fresh run. Set `SEMANTIST_BENCH_LLM=1` to enable SemantiST's optional LLM
-planner; the default campaign includes native fuzzing and the symbolic phase.
+planner; the default campaign uses native semantic guidance without symbolic execution.
 
 The Basic targets compile against the normalized OSCAT Basic project. Network
 and Building use the suite's normalized exports and typed compatibility stubs.
@@ -71,16 +71,15 @@ The 100-target roster is a selection, not a completed validation result.
 For the formal `overall` experiment, see [the experiment runner](../experiments/README.md).
 It has 1,500 trials (100 targets, three tools, five seeds each), with 300 seconds
 of online wall time per trial; the full deduplicated comparison matrix has
-3,500 jobs, and 600 seconds belongs only to the separate budget comparison.
+3,000 jobs, and 600 seconds belongs only to the separate budget comparison.
 All three tools are built and all SemantiST plans frozen before any search;
 then SemantiST, AFL++ and ICSQuartz run as separate commands in one timestamped
 `artifacts/experiments/` root on the `/home` disk. They use physical CPU pools
 0-9, 10-19 and 20-29 respectively, two cores and 8 GiB per trial. The online
-clock includes initialization and SemantiST online KLEE. Failed trials require
+clock includes initialization and native search. Failed trials require
 inspection and `--retry-failed`; changed code requires a new image and root.
-Network and Building currently use approximate compatibility models; some
-targets are native-only for symbolic search. Report source/model
-fidelity, native support, symbolic support, and probe coverage per target.
+Network and Building currently use approximate compatibility models. Report
+source/model fidelity, native support, and probe coverage per target.
 Confirmed findings are reproducible under the normalized source, stubs, and
 harness, not automatically under the original vendor runtime.
 

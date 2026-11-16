@@ -138,9 +138,8 @@ def build_targets(args: argparse.Namespace, layout: Layout) -> Path:
     if build_timeout_s <= 0:
         raise ValueError("--build-timeout must be greater than zero")
     build_deadline = time.monotonic() + build_timeout_s
-    # The parent process enforces this deadline for each phase.  The absolute
-    # wall-clock value lets build_target.sh pass the same remaining budget to
-    # its symbolic build instead of restarting a fresh default timeout.
+    # The parent enforces the deadline for each build phase. Explicit symbolic
+    # builds share the same remaining budget.
     build_deadline_ns = time.time_ns() + int(build_timeout_s * 1_000_000_000)
     env["SEMANTIST_BUILD_DEADLINE_EPOCH_NS"] = str(build_deadline_ns)
     vclock_lib = env.get("SEMANTIST_RUSTY_STDLIB_VCLOCK_LIB")
@@ -158,6 +157,7 @@ def build_targets(args: argparse.Namespace, layout: Layout) -> Path:
             "SEMANTIST_SEMANTIC_INSTRUMENTATION": "ir",
             "SEMANTIST_BUILD_COMMON": os.environ.get("SEMANTIST_BUILD_COMMON", "0"),
             "SEMANTIST_INPROCESS_REQUIRED": "1",
+            "SEMANTIST_SYMBOLIC": "0" if getattr(args, "no_symbolic", True) else "1",
         }
     )
     stg_dir = layout.run_dir / "stg"
@@ -206,7 +206,7 @@ def prepare_bundle(args: argparse.Namespace, layout: Layout) -> dict:
     for name in ("execution-contract.json", "abi.json", "state-layout.json"):
         if (source_bundle / name).exists():
             shutil.copy2(source_bundle / name, bundle / name)
-    if (source_bundle / "klee").is_dir():
+    if not getattr(args, "no_symbolic", True) and (source_bundle / "klee").is_dir():
         shutil.copytree(source_bundle / "klee", bundle / "klee", dirs_exist_ok=True)
     contract = {}
     contract_path = bundle / "execution-contract.json"
@@ -228,7 +228,7 @@ def prepare_bundle(args: argparse.Namespace, layout: Layout) -> dict:
 
 def run_campaign(args: argparse.Namespace, layout: Layout, target_bin: Path, contract: dict) -> None:
     config = {
-        "mode": "hybrid",
+        "mode": "semantic_guided_fuzzing" if args.no_symbolic else "hybrid",
         "engine": "rust",
         "function": args.function,
         "st_file": str(args.st_file),
@@ -419,16 +419,16 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--fuzz-iterations", type=int)
     parser.add_argument("--fuzz-timeout", type=int,
-                        help="time limit in seconds; with --full-hybrid-duration this is the total campaign budget")
+                        help="time limit in seconds for the fuzzing campaign")
     parser.add_argument("--full-fuzz-duration", action="store_true",
                         help="run the native fuzz loop for the entire --fuzz-timeout duration")
     parser.add_argument("--full-hybrid-duration", action="store_true",
-                        help="keep the native loop running within the total --fuzz-timeout campaign budget")
+                        help="legacy option: run the native loop within the total campaign budget")
     parser.add_argument(
         "--build-timeout",
         type=float,
         default=120.0,
-        help="shared deadline in seconds for compiler, native link, and symbolic build phases",
+        help="shared deadline in seconds for compilation and native linking",
     )
     parser.add_argument(
         "--semantic-runtime-trace",
@@ -467,7 +467,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--search-jobs", type=int, default=12, help="parallel native probes in a campaign")
     parser.add_argument("--solver-jobs", type=int, default=1)
-    parser.add_argument("--no-symbolic", action="store_true")
+    symbolic_group = parser.add_mutually_exclusive_group()
+    symbolic_group.add_argument("--no-symbolic", action="store_true", default=True,
+                                help="disable legacy symbolic execution (default)")
+    symbolic_group.add_argument("--symbolic", dest="no_symbolic", action="store_false",
+                                help="enable legacy KLEE execution; requires an external KLEE toolchain")
     parser.add_argument("--symbolic-initial-only", action="store_true")
     parser.add_argument("--online-symbolic-max-queries", type=int, default=0,
                         help="enable up to this many online KLEE queries (default: disabled)")

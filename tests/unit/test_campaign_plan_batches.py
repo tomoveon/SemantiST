@@ -50,6 +50,17 @@ def test_batch_rejects_invalid_peer_and_duplicate_actions():
                             tasks=tasks, seen_actions=seen, max_plans=2)
 
 
+def test_batch_accepts_plan_without_solver_fields():
+    plan = _plan(7)
+    plan.pop("suggested_symbolic_fields")
+    accepted, rejected = validate_plan_batch(
+        {"contract_id": "contract", "plans": [plan]}, abi=ABI,
+        contract_id="contract", tasks={"risk-1": {"evidence_refs": ["stg:stg-goal"]}},
+        seen_actions=set(), max_plans=1)
+    assert [item["plan_id"] for item in accepted] == ["plan"]
+    assert rejected == []
+
+
 def test_native_plan_feedback_includes_semantic_hits_without_losing_plain_validity():
     calls = []
     plain = Observation(returncode=0, timed_out=False, stderr="")
@@ -189,6 +200,8 @@ def test_plan_rounds_rotate_tasks_and_use_probe_source(tmp_path, monkeypatch):
         ["risk-3", "risk-4", "risk-5"],
         ["risk-6", "risk-7", "risk-0"],
     ]
+    assert "symbolic" not in json.dumps(prompts[0]).lower()
+    assert "solver" not in json.dumps(prompts[0]).lower()
 
 
 def test_generated_property_plan_receives_cited_text_and_helper_semantics(tmp_path, monkeypatch):

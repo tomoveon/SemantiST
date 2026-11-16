@@ -132,8 +132,6 @@ def _run_one(target: dict[str, Any], out_dir: Path, args: argparse.Namespace) ->
         sys.executable,
         "-m",
         "fuzzer.pipeline.core",
-        "--mode",
-        "hybrid",
         "--st-file",
         str(target["st_file"]),
         "--function",
@@ -465,7 +463,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--suite", choices=("defects", "benchmarks", "all"), default="defects")
     parser.add_argument("--variant", choices=("buggy", "fixed", "both"), default="both")
     parser.add_argument("--time-per-target", type=int, default=300,
-                        help="seconds forwarded as each target's fuzz-timeout; total campaign budget with --full-hybrid-duration")
+                        help="seconds forwarded as each target's fuzz-timeout")
     parser.add_argument("--benchmark-manifest", type=Path, default=BENCHMARK_MANIFEST,
                         help="target index for --suite benchmarks (default: curated OSCAT suite)")
     parser.add_argument("--build-overhead", type=int, default=180)

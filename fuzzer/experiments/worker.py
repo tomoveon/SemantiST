@@ -11,10 +11,12 @@ import time
 from pathlib import Path
 from typing import Any
 
-from fuzzer.experiments.artifacts import (OFFLINE_SOLVER_SEED_PREFIX, _contract_id, _copy_template,
-                                          build_path, plan_path, validate_build_inputs, write_json)
+from fuzzer.experiments.artifacts import (_contract_id, _copy_template, build_path, plan_path,
+                                          validate_build_inputs, write_json)
 from fuzzer.experiments.matrix import CONFIGURATIONS, Job, ROOT, validate_job
 from fuzzer.pipeline.campaign import Campaign
+
+_LEGACY_SOLVER_SEED_PREFIX = "offline-solver-"
 
 
 def result_path(root: Path, job: Job) -> Path:
@@ -51,6 +53,9 @@ def _semantist_trial(root: Path, job: Job, run_dir: Path,
     validate_build_inputs(build, job.target)
     build_metadata = json.loads((build / "build.json").read_text(encoding="utf-8"))
     _copy_template(build, run_dir)
+    initial_seeds = run_dir / "unified-corpus" / "seeds"
+    for seed in initial_seeds.glob(f"{_LEGACY_SOLVER_SEED_PREFIX}*.seed"):
+        seed.unlink()
     flags = dict(CONFIGURATIONS[job.configuration])
     # An LLM ablation still uses the same STG tasks and native execution path.
     prepared = None
@@ -69,25 +74,23 @@ def _semantist_trial(root: Path, job: Job, run_dir: Path,
         source_seeds = frozen_plan / "unified-corpus" / "seeds"
         destination = run_dir / "unified-corpus" / "seeds"
         for name in plan["seed_files"]:
-            if flags.get("no_klee_seed") and name.startswith(OFFLINE_SOLVER_SEED_PREFIX):
+            if name.startswith(_LEGACY_SOLVER_SEED_PREFIX):
                 continue
             shutil.copy2(source_seeds / name, destination / name)
         planned_tasks = frozen_plan / "bundle" / "goal-tasks.json"
         if planned_tasks.is_file():
             shutil.copy2(planned_tasks, run_dir / "bundle" / "goal-tasks.json")
-        prepared = {"plan_id": plan["plan_id"], "summary": plan["summary"],
-                    "symbolic_suggestions": plan["symbolic_suggestions"],
-                    "solver_hints": plan.get("solver_hints") or {}}
+        prepared = {"plan_id": plan["plan_id"], "summary": plan["summary"]}
         if plan.get("checked_binary"):
             target_binary = frozen_plan / plan["checked_binary"]
             if not target_binary.is_file():
                 return {"status": "prerequisite_missing", "reason": f"missing checked binary: {target_binary}"}
     config: dict[str, Any] = {
-        "mode": "hybrid", "engine": "rust", "function": job.target["function"],
+        "mode": "semantic_guided_fuzzing", "engine": "rust", "function": job.target["function"],
         "contract_id": _contract_id(run_dir), "ablations": flags,
         "prepared_llm": prepared,
         "online_budget_from_start": True,
-        "full_hybrid_duration": True,
+        "full_fuzz_duration": True,
         "review_budget_s": review_seconds,
         "seed": job.seed, "fuzz_timeout": job.online_seconds,
         "max_evaluations": None,
@@ -127,7 +130,6 @@ def _semantist_trial(root: Path, job: Job, run_dir: Path,
             os.environ["SEMANTIST_SEMANTIC_RATIO"] = previous_semantic_ratio
     report = json.loads((run_dir / "report.json").read_text(encoding="utf-8"))
     engine = json.loads((run_dir / "metrics" / "engine-summary.json").read_text(encoding="utf-8"))
-    solver_feedback = report.get("solver_feedback") or {}
     online_start = report.get("online_start_offset_s") or 0.0
     all_findings = report.get("findings", [])
     findings = [item for item in all_findings
@@ -139,13 +141,12 @@ def _semantist_trial(root: Path, job: Job, run_dir: Path,
         "llm_planning_s": plan.get("planning_seconds") if prepared else 0,
         "oracle_generation_s": plan.get("oracle_generation_seconds") if prepared else 0,
         "checker_build_s": plan.get("checker_build_seconds") if prepared else 0,
-        "offline_klee_s": plan.get("offline_solver_seconds") if prepared else 0,
         "planning_review_s": plan.get("planning_review_seconds") if prepared else 0,
     }
     shared = preparation_costs["common_build_s"]
     own = [preparation_costs[key] for key in
            ("oracle_generation_s", "checker_build_s", "llm_planning_s",
-            "offline_klee_s", "planning_review_s")]
+            "planning_review_s")]
     amortized = (shared / 15 + sum(own) / 5
                  if isinstance(shared, (int, float))
                  and all(isinstance(value, (int, float)) for value in own) else None)
@@ -175,7 +176,6 @@ def _semantist_trial(root: Path, job: Job, run_dir: Path,
         "status": "completed" if engine.get("executions", 0) else "failed",
         "reason": None if engine.get("executions", 0) else "native engine completed without executing an input",
         "supported": True,
-        "symbolic_support": (report.get("execution_status") or {}).get("symbolic"),
         "confirmed": len(confirmed_findings),
         "ordinary_confirmed": len(common_findings),
         "silent_confirmed": len(property_findings),
@@ -210,9 +210,6 @@ def _semantist_trial(root: Path, job: Job, run_dir: Path,
             "state_progress": engine.get("state_transition_novelty", 0),
             "finding_candidates": engine.get("candidates", 0),
             "shared_corpus": True,
-            "enqueued": solver_feedback.get("enqueued", 0),
-            "executed": engine.get("solver_seeds_executed", 0),
-            "retained": engine.get("solver_seeds_retained", 0),
             "events_file": "metrics/events.jsonl",
         },
         "mutation": {
@@ -334,7 +331,7 @@ def _external_trial(root: Path, job: Job, run_dir: Path,
     common_metadata = json.loads((common_build / "build.json").read_text(encoding="utf-8"))
     preparation_costs = {"common_build_s": common_metadata.get("build_seconds"),
                          "adapter_build_s": build_result.get("build_seconds"),
-                         "llm_planning_s": 0, "offline_klee_s": 0,
+                         "llm_planning_s": 0,
                          "planning_review_s": 0}
     common_seconds = preparation_costs["common_build_s"]
     adapter_seconds = preparation_costs["adapter_build_s"]

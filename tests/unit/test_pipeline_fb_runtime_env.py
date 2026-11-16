@@ -13,6 +13,7 @@ sys.path.insert(0, str(ROOT))
 from fuzzer.pipeline.core import (  # noqa: E402
     Layout,
     build_targets,
+    prepare_bundle,
     record_build_failure,
     run_campaign,
 )
@@ -51,6 +52,7 @@ class PipelineFunctionBlockRuntimeEnvTests(unittest.TestCase):
             for _command, env, _timeout in calls:
                 self.assertEqual(env["SEMANTIST_SEMANTIC_INSTRUMENTATION"], "ir")
                 self.assertEqual(env["SEMANTIST_INPROCESS_REQUIRED"], "1")
+                self.assertEqual(env["SEMANTIST_SYMBOLIC"], "0")
                 self.assertEqual(env["SEMANTIST_LIBRARY_FILE"], str(library))
                 self.assertEqual(env["SEMANTIST_LIBRARY_STUBS"], str(stubs))
                 self.assertEqual(
@@ -63,6 +65,19 @@ class PipelineFunctionBlockRuntimeEnvTests(unittest.TestCase):
             self.assertGreater(calls[1][2], 0.0)
             self.assertLessEqual(calls[1][2], calls[0][2])
             self.assertLessEqual(calls[0][2], 5.0)
+
+    def test_default_bundle_does_not_import_stale_klee_artifacts(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            layout = Layout.from_run_dir(root / "run", root / "build")
+            layout.mkdirs()
+            source = layout.build / "bundle"
+            (source / "klee").mkdir(parents=True)
+            (source / "klee" / "manifest.json").write_text("{}", encoding="utf-8")
+            (source / "execution-contract.json").write_text("{}", encoding="utf-8")
+            with patch("fuzzer.pipeline.core.write_goal_tasks"):
+                prepare_bundle(argparse.Namespace(no_symbolic=True), layout)
+            self.assertFalse((layout.run_dir / "bundle" / "klee").exists())
 
     def test_build_timeout_must_be_positive(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

@@ -16,7 +16,7 @@ from fuzzer.pipeline.probe import classify, is_finding_candidate
 from fuzzer.pipeline.probe_audit import audit_probe_completeness
 
 
-PLANNER_SYSTEM_MESSAGE = """You plan native Structured Text tests before hybrid search.
+PLANNER_SYSTEM_MESSAGE = """You plan native Structured Text tests for semantic-guided fuzzing.
 Return only a PlanBatch JSON object with exactly contract_id and plans. Each plan
 must target a supplied task and cite supplied evidence references. Use the ABI,
 cycle effects, source excerpt, STG goal, probe status and valid example to choose
@@ -36,14 +36,11 @@ cover the entire ABI output domain; such a test cannot distinguish a violation.
 Include at least one plan for each required_plan_classes entry in the batch.
 A property plan does not replace a plan for a structural STG risk.
 Produce distinct plans whose native execution could reach the target or improve
-coverage, valid state or target distance. Symbolic field suggestions must name
-controllable frame ABI fields; they do not establish a solver result. Optional
-solver_triggers may name task_distance_improved, native_hazard_reach,
-state_frontier or task_stagnation when the supplied task supports them.
+coverage, valid state or target distance.
 Read previous_feedback before revising: correct rejected values and actions,
 preserve the original plan's task and evidence, and do not repeat rejected or
 non-novel actions. A plan with generic coverage but no target_progress should
-be revised toward its named task. The native executor, KLEE and finding verifier decide outcomes.
+be revised toward its named task. Native execution and cold replay decide outcomes.
 For typed scalar arrays, use a JSON list of ABI element values; the validator
 packs it into native bytes. For output properties, initialize persistent state
 in one frame and test a changed input in a later frame.
@@ -67,7 +64,6 @@ def _example(abi: dict[str, Any], contract_id: str | None,
     plan = {"plan_id": "valid-example", "task_id": task_id,
             "contract_id": contract_id, "evidence_refs": evidence_refs[:1],
             "priority": 1,
-            "suggested_symbolic_fields": [],
             "actions": [{"op": "set", "inputs": inputs}]}
     return validate_plan(plan, abi=abi, contract_id=contract_id, task_id=task_id,
                          allowed_evidence_refs=set(evidence_refs), max_frames=1)
@@ -133,6 +129,7 @@ def run_plan_batches(campaign: Any) -> None:
     campaign.llm_symbolic_suggestions = {}
     campaign.llm_solver_hints = {}
     ablations = campaign.config.get("ablations", {})
+    symbolic_enabled = not ablations.get("no_symbolic", True)
     if not (ablations.get("llm") or ablations.get("llm_initial_only")):
         return
     offline = bool(campaign.config.get("llm_offline"))
@@ -245,7 +242,7 @@ def run_plan_batches(campaign: Any) -> None:
             "abstraction_fields": [item.get("field") for item in task.get("abstraction") or []],
             "controllable_fields": campaign._llm_controllable_fields(
                 abi, set(task.get("controllable_fields") or []) or None),
-            "reachable_prefix_ids": [], "symbolic_suitable": task.get("symbolic_suitable"),
+            "reachable_prefix_ids": [],
             "modeling_status": task.get("plan_modeling_status"),
         }
     if not config.available and not offline:
@@ -334,8 +331,6 @@ def run_plan_batches(campaign: Any) -> None:
                 {"plan_id": "unique string", "task_id": "listed task_id",
                  "contract_id": "same contract_id", "priority": 1,
                  "evidence_refs": ["supplied reference"],
-                 "suggested_symbolic_fields": ["controllable field"],
-                 "solver_triggers": ["task_distance_improved"],
                  "actions": [{"op": "set|pulse|hold|wait|repeat"}]}]},
             "action_forms": [
                 {"op": "set", "inputs": {"ABI_FIELD": "typed value"}},
@@ -393,12 +388,13 @@ def run_plan_batches(campaign: Any) -> None:
             valid_count += 1
             task_id = plan["task_id"]
             native_summary: dict[str, Any] = {}
-            suggested = plan.get("suggested_symbolic_fields") or []
-            member_parents = {name: entry.get("_parent")
-                              for name, entry in _field_map(abi).items()
-                              if entry.get("_parent")}
+            suggested = (plan.get("suggested_symbolic_fields") or []) if symbolic_enabled else []
+            member_parents = ({name: entry.get("_parent")
+                               for name, entry in _field_map(abi).items()
+                               if entry.get("_parent")} if symbolic_enabled else {})
             symbolic_names = [member_parents.get(name, name) for name in suggested]
-            supported, concretized = symbolic_scope(abi, symbolic_names)
+            supported, concretized = (symbolic_scope(abi, symbolic_names)
+                                      if symbolic_enabled else ([], []))
             if concretized:
                 campaign.metrics.event("llm_symbolic_suggestion", task_id=task_id,
                                        plan_id=plan["plan_id"], status="UNSUPPORTED",
@@ -532,10 +528,11 @@ def run_plan_batches(campaign: Any) -> None:
                         if supported:
                             existing = campaign.llm_symbolic_suggestions.setdefault(task_id, [])
                             existing.extend(name for name in supported if name not in existing)
-                        campaign.llm_solver_hints[task_id] = {
-                            "priority": plan.get("priority", 50),
-                            "triggers": plan.get("solver_triggers") or [],
-                        }
+                        if symbolic_enabled:
+                            campaign.llm_solver_hints[task_id] = {
+                                "priority": plan.get("priority", 50),
+                                "triggers": plan.get("solver_triggers") or [],
+                            }
                         native_hits.update(observation.hits)
                         if state is not None:
                             native_states.add(state)

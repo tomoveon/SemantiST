@@ -4,13 +4,13 @@ set -euo pipefail
 repo_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$repo_root"
 
-# This host assigns CPU IDs 0-31 to 32 distinct physical cores.
+# This host assigns CPU IDs 0-23 to 24 distinct physical cores.
 python3 - <<'PY'
 from fuzzer.cli.experiment import _physical_cpus
 
-expected = [[cpu, cpu + 1] for cpu in range(0, 32, 2)]
-if _physical_cpus(16) != expected:
-    raise SystemExit("quick ablation requires physical CPU IDs 0-31 to be available and distinct")
+expected = [[cpu, cpu + 1] for cpu in range(0, 24, 2)]
+if _physical_cpus(12) != expected:
+    raise SystemExit("quick ablation requires physical CPU IDs 0-23 to be available and distinct")
 PY
 
 image_tag="semantist:ablation-quick-$(date +%Y%m%d-%H%M%S)"
@@ -29,8 +29,8 @@ python3 -m fuzzer.cli.experiment prepare --execute --allow-formal \
   --build-jobs 8 --plan-jobs 4 \
   2>&1 | tee "$run_root/prepare.log"
 
-configurations=(full no_llm no_klee_seed no_stg)
-cpu_pools=(0-7 8-15 16-23 24-31)
+configurations=(full no_llm no_stg)
+cpu_pools=(0-7 8-15 16-23)
 pids=()
 for index in "${!configurations[@]}"; do
   configuration="${configurations[$index]}"

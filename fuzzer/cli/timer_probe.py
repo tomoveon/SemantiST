@@ -48,7 +48,7 @@ def build(semantics: str, run_dir: Path) -> Path:
     env["SEMANTIST_TIMER_SEMANTICS_NAME"] = semantics
     command = [
         sys.executable, "-m", "fuzzer.pipeline.core",
-        "--mode", "hybrid", "--st-file", str(ST_FILE), "--function", "TIMER_PROBE",
+        "--st-file", str(ST_FILE), "--function", "TIMER_PROBE",
         "--run-dir", str(run_dir), "--build-only",
     ]
     subprocess.run(command, cwd=ROOT, env=env, check=True, capture_output=True)

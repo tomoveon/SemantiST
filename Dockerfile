@@ -88,49 +88,9 @@ RUN cargo build --workspace --release --locked \
     && test -x "${CARGO_TARGET_DIR}/release/stg-ir-instrument"
 
 
-# --- KLEE backend and virtual-clock standard library -------------------
-# Build KLEE and the virtual-clock library in the main image so a fresh build
-# has the same toolchain used by the current pipeline.
-ARG DEBIAN_FRONTEND=noninteractive
-ARG KLEE_VERSION=v3.3
-ARG Z3_VERSION=z3-4.13.4
-
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    cmake ninja-build llvm-18 llvm-18-dev llvm-18-tools clang-18 \
-    libpolly-18-dev lld-18 libgoogle-perftools-dev libsqlite3-dev \
-    libboost-all-dev libcap-dev python3-tabulate file gdb \
-    && rm -rf /var/lib/apt/lists/*
-
-RUN git clone --depth 1 --branch "${Z3_VERSION}" https://github.com/Z3Prover/z3.git /opt/z3-src \
-    && cmake -S /opt/z3-src -B /opt/z3-src/build -G Ninja \
-         -DCMAKE_BUILD_TYPE=Release -DZ3_BUILD_LIBZ3_SHARED=ON \
-         -DZ3_BUILD_EXECUTABLE=ON -DZ3_ENABLE_EXAMPLE_TARGETS=OFF \
-         -DCMAKE_INSTALL_PREFIX=/usr/local \
-    && ninja -C /opt/z3-src/build install && ldconfig
-
-RUN git clone --depth 1 --branch "${KLEE_VERSION}" https://github.com/klee/klee.git /opt/klee-src \
-    && cmake -S /opt/klee-src -B /opt/klee-src/build -G Ninja \
-         -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/opt/klee \
-         -DLLVM_DIR=/usr/lib/llvm-18/lib/cmake/llvm \
-         -DENABLE_SOLVER_Z3=ON -DENABLE_SOLVER_STP=OFF -DENABLE_SOLVER_METASMT=OFF \
-         -DENABLE_POSIX_RUNTIME=OFF -DENABLE_KLEE_UCLIBC=OFF \
-         -DENABLE_UNIT_TESTS=OFF -DENABLE_SYSTEM_TESTS=OFF \
-         -DKLEE_RUNTIME_BUILD_TYPE=Release \
-         -DCMAKE_C_COMPILER=clang-18 -DCMAKE_CXX_COMPILER=clang++-18 \
-    && ninja -C /opt/klee-src/build install && test -x /opt/klee/bin/klee
-
-ENV SEMANTIST_KLEE=/opt/klee/bin/klee \
-    SEMANTIST_KLEE_INCLUDE=/opt/klee/include \
-    SEMANTIST_KLEE_LIB=/opt/klee/lib \
-    SEMANTIST_CLANG18=/usr/bin/clang-18 \
-    SEMANTIST_LLVM18_BIN=/usr/lib/llvm-18/bin \
-    SEMANTIST_LLVM16_BIN=/usr/lib/llvm-18/bin \
-    SEMANTIST_LLVM_AS16=/usr/lib/llvm-18/bin/llvm-as \
-    SEMANTIST_LLVM_LINK16=/usr/lib/llvm-18/bin/llvm-link \
-    SEMANTIST_LLVM_NM16=/usr/lib/llvm-18/bin/llvm-nm \
-    SEMANTIST_RUSTY_STDLIB_VCLOCK_DIR=/opt/rusty-stdlib-vclock \
-    SEMANTIST_RUSTY_STDLIB_VCLOCK_LIB=/opt/rusty-stdlib-vclock/target/release/libiec61131std.a \
-    PATH="/opt/klee/bin:/usr/lib/llvm-18/bin:${PATH}"
+# Native virtual-clock standard library used by the fuzzing harness.
+ENV SEMANTIST_RUSTY_STDLIB_VCLOCK_DIR=/opt/rusty-stdlib-vclock \
+    SEMANTIST_RUSTY_STDLIB_VCLOCK_LIB=/opt/rusty-stdlib-vclock/target/release/libiec61131std.a
 
 COPY compiler/toolchain/stdlib-patches/ /opt/stdlib-patches/
 RUN rm -rf "${SEMANTIST_RUSTY_STDLIB_VCLOCK_DIR}" \

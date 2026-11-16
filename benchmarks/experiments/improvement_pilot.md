@@ -27,7 +27,7 @@ python3 -m fuzzer.cli.experiment summary --experiment overall --root "$RUN_ROOT"
 
 必须指定 `--schedule standard`：现有 `target_waves` 只接受 1,500 项的完整正式矩阵。`overall` 和 `--allow-formal` 在这里仅用于复用现有运行器的筛选与时长门槛；pilot 结果目录不可与正式实验目录混用。并发 6 次时最多使用 12 个物理核；每项仍受现有的两核、8 GiB 限制。构建和 SemantiST LLM plan 冻结在 100 秒在线计时之前。清单和生成入口独立于正式 `selection.json` 与 `matrix.py`，不会改变正式实验矩阵。
 
-检查结果目录的 `summary.json`、`per-target.json`：先看 60 项是否完成，再看有发现的目标、首次发现时间。SemantiST 还应看引擎 `metrics/engine-summary.json` 的序列和后缀 scan 吞吐，以及现有反馈事件中任务距离、前缀和 KLEE seed 的执行/保留情况。FUNCTION_BLOCK 要结合 ICSQuartz 原始 crash 文件与周期元数据解释确认结果。
+检查结果目录的 `summary.json`、`per-target.json`：先看 60 项是否完成，再看有发现的目标、首次发现时间。SemantiST 还应看引擎 `metrics/engine-summary.json` 的序列和后缀 scan 吞吐，以及现有反馈事件中任务距离、前缀和 LLM 种子的执行/保留情况。FUNCTION_BLOCK 要结合 ICSQuartz 原始 crash 文件与周期元数据解释确认结果。
 
 做 A/B 改动时保持相同目标、seed、在线时长和两核预算；性能改善还要确认三个多周期哨兵没有退化。改动有希望后再增加重复种子，最终仍回到冻结的 100 目标正式矩阵评估。
 

@@ -25,7 +25,7 @@ from fuzzer.llm.plan import _field_map
 
 
 def _normalize_ablations(config: dict[str, Any]) -> dict[str, Any]:
-    """Normalize aliases without silently disabling search capabilities."""
+    """Normalize aliases and default to native semantic-guided fuzzing."""
     ablations = dict(config.get("ablations") or {})
     aliases = {
         "v3_no_symbolic": "no_symbolic",
@@ -42,6 +42,7 @@ def _normalize_ablations(config: dict[str, Any]) -> dict[str, Any]:
     for alias, canonical in aliases.items():
         if canonical not in ablations and alias in config:
             ablations[canonical] = config[alias]
+    ablations.setdefault("no_symbolic", True)
     config["ablations"] = ablations
     return ablations
 
@@ -1262,11 +1263,8 @@ class Campaign:
                 symbolic_reason = "symbolic_model_unavailable"
             symbolic_status = "UNSUPPORTED"
         if ablations.get("no_symbolic"):
-            # No query was requested by the caller.  Keep this distinct from
-            # a completed solver phase so batch reports cannot turn an
-            # intentional native-only run into a clean symbolic result.
-            symbolic_status = "UNSUPPORTED"
-            symbolic_reason = "disabled_by_no_symbolic_ablation"
+            symbolic_status = "NOT_RUN"
+            symbolic_reason = "disabled"
         if any(status == "TIMEOUT" for status in query_statuses) or any(
                 status == "TIMEOUT" for status in native_replay_statuses):
             symbolic_status = "TIMEOUT"
@@ -1320,13 +1318,14 @@ class Campaign:
         progress_by_task = {item.get("task_id"): dict(item) for item in engine_progress
                             if isinstance(item, dict) and item.get("task_id")}
         for task_id, progress in progress_by_task.items():
-            progress["klee_queries_used"] = sum(item.get("task_id") == task_id
-                                                for item in self.symbolic_results)
-            progress["klee_queries_remaining"] = max(
-                0, getattr(self, "_solver_task_limits", {}).get(task_id, self.max_evaluations)
-                - progress["klee_queries_used"])
-            progress["klee_query_statuses"] = [item.get("status") for item in self.symbolic_results
-                                               if item.get("task_id") == task_id]
+            if not ablations.get("no_symbolic", True):
+                progress["klee_queries_used"] = sum(item.get("task_id") == task_id
+                                                    for item in self.symbolic_results)
+                progress["klee_queries_remaining"] = max(
+                    0, getattr(self, "_solver_task_limits", {}).get(task_id, self.max_evaluations)
+                    - progress["klee_queries_used"])
+                progress["klee_query_statuses"] = [item.get("status") for item in self.symbolic_results
+                                                   if item.get("task_id") == task_id]
             progress["remaining_time_s"] = max(0.0, self.deadline - time.monotonic())
         metric_snapshot = self.metrics.summary()
         event_counts = metric_snapshot.get("events", {})
@@ -1349,7 +1348,8 @@ class Campaign:
             "status_counts": status_counts,
             "probe_audit": {key: value for key, value in probe_audit.items() if key != "risks"},
             "verification_status": "incomplete" if probe_audit["status"] != "COMPLETE"
-            or symbolic_status in {"FAILED", "UNSUPPORTED", "TIMEOUT", "REPLAY_MISMATCH", "NOT_RUN", "INCOMPLETE"}
+            or (not ablations.get("no_symbolic") and symbolic_status in
+                {"FAILED", "UNSUPPORTED", "TIMEOUT", "REPLAY_MISMATCH", "NOT_RUN", "INCOMPLETE"})
             or any(item.get("status") in {"FAILED", "TIMEOUT", "REPLAY_MISMATCH", "INSTRUMENTATION_ABORT"}
                    for item in getattr(self, "native_replay_results", []))
             or any(item.get("status") in {"FAILED", "TIMEOUT", "REPLAY_MISMATCH", "INSTRUMENTATION_ABORT"}
@@ -1433,7 +1433,7 @@ class Campaign:
         ablations = self.config.get("ablations", {})
         # `symbolic_initial_only` keeps this startup pass and disables only
         # live prefix queries.
-        if ablations.get("no_symbolic"):
+        if ablations.get("no_symbolic", True):
             return
         klee_dir = self.bundle / "klee"
         if not (klee_dir / "manifest.json").exists():
@@ -1553,7 +1553,7 @@ class Campaign:
         the native probe can register a candidate or finding.
         """
         ablations = self.config.get("ablations", {})
-        if ablations.get("no_symbolic") or ablations.get("symbolic_initial_only"):
+        if ablations.get("no_symbolic", True) or ablations.get("symbolic_initial_only"):
             return
         from compiler.symbolic.solver import run_query
 
@@ -1823,7 +1823,8 @@ class Campaign:
         """Run the Rust/LibAFL in-process fuzz loop and confirm its candidates."""
         import subprocess
 
-        symbolic_start = self.config.get("ablations", {}).get("symbolic_start", "import")
+        ablations = self.config.get("ablations", {})
+        symbolic_start = ablations.get("symbolic_start", "import")
         from fuzzer.pipeline.plan_batches import run_plan_batches
 
         self.phase_times_s = getattr(self, "phase_times_s", {})
@@ -1852,17 +1853,16 @@ class Campaign:
                 or self.config.get("ablations", {}).get("no_stg_guidance")):
             self._verify_planned_prefixes()
         self._verify_property_witnesses()
-        self.symbolic_startup_deadline = min(
-            self.engine_deadline, time.monotonic() + max(0.0, float(
-                self.config.get("symbolic_startup_budget_s", 30.0))))
-        if symbolic_start == "replay":
-            # Replay mode skips cold startup queries; online KLEE still uses
-            # native, task-related prefixes while the engine is running.
-            self.metrics.event("symbolic_startup", attempted=0, skipped=True, mode="replay")
-        else:
-            phase_started = time.monotonic()
-            self.run_symbolic_startup()
-            self.phase_times_s["symbolic_startup"] = round(time.monotonic() - phase_started, 3)
+        if not ablations.get("no_symbolic", True):
+            self.symbolic_startup_deadline = min(
+                self.engine_deadline, time.monotonic() + max(0.0, float(
+                    self.config.get("symbolic_startup_budget_s", 30.0))))
+            if symbolic_start == "replay":
+                self.metrics.event("symbolic_startup", attempted=0, skipped=True, mode="replay")
+            else:
+                phase_started = time.monotonic()
+                self.run_symbolic_startup()
+                self.phase_times_s["symbolic_startup"] = round(time.monotonic() - phase_started, 3)
         engine_budget_s = self.engine_deadline - time.monotonic()
         if engine_budget_s <= 0:
             self.metrics.event("engine_finished", returncode=None, timed_out=True,
@@ -1870,10 +1870,12 @@ class Campaign:
             raise RuntimeError("campaign budget exhausted before the native engine")
         full_fuzz_duration = bool(self.config.get("full_fuzz_duration"))
         full_hybrid_duration = bool(self.config.get("full_hybrid_duration"))
-        engine_runtime_s = (self.time_budget_s - 180.0 if full_fuzz_duration else
+        engine_runtime_s = (engine_budget_s if full_fuzz_duration and self.config.get("online_budget_from_start") else
+                            self.time_budget_s - 180.0 if full_fuzz_duration else
                             engine_budget_s if full_hybrid_duration else
                             max(0.001, engine_budget_s - min(3.0, max(0.25, engine_budget_s * 0.1))))
-        if full_fuzz_duration and engine_budget_s < engine_runtime_s + 5.0:
+        if (full_fuzz_duration and not self.config.get("online_budget_from_start")
+                and engine_budget_s < engine_runtime_s + 5.0):
             raise RuntimeError("insufficient campaign time for the requested native fuzz duration")
         engine = self.target_binary.parent / "semantist-inprocess"
         if not engine.exists():
@@ -1906,7 +1908,7 @@ class Campaign:
         environment = os.environ.copy()
         environment["SEMANTIST_V3_RUN_DIR"] = str(self.run_dir)
         environment["SEMANTIST_ONLINE_SYMBOLIC"] = "1" if (
-            not ablations.get("no_symbolic")
+            not ablations.get("no_symbolic", True)
             and not ablations.get("symbolic_initial_only")
             and int(self.config.get("online_symbolic_max_queries", 0)) > 0
         ) else "0"
@@ -1992,7 +1994,7 @@ class Campaign:
         self._engine_stop_event = online_stop
         solver_thread = None
         solver_ablations = self.config.get("ablations", {})
-        if (not solver_ablations.get("no_symbolic")
+        if (not solver_ablations.get("no_symbolic", True)
                 and not solver_ablations.get("symbolic_initial_only")
                 and int(self.config.get("online_symbolic_max_queries", 0)) > 0):
             def solver_worker() -> None:
@@ -2170,8 +2172,6 @@ class Campaign:
                     if len(self.candidates) > previous_count:
                         self._run_confirmation()
         self._run_confirmation()
-        self.metrics.event("post_fuzz_symbolic_verification", status="skipped",
-                           reason="native_confirmation_only")
         self.phase_times_s["result_review"] = round(time.monotonic() - review_started, 3)
         self.metrics.write_summary()
         self._write_report()
@@ -2190,5 +2190,5 @@ class Campaign:
             config=self.config,
         )
         if self.config.get("engine") != "rust":
-            raise RuntimeError("hybrid campaigns must use the Rust engine")
+            raise RuntimeError("SemantiST campaigns must use the Rust engine")
         return self.run_rust_engine()
