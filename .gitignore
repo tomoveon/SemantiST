@@ -15,11 +15,18 @@ htmlcov/
 /build/
 /dist/
 
-# Local research and design notes; runtime prompts live in source code.
+# Rust/Cargo build output
+target/
+
+# Local research, notes, and one-off experiment tooling; runtime prompts live
+# in source code.
 /docs/*
 /paper/*
+/temp/
+# Manual CODESYS verification records (videos, logs, notes)
+/codesys_results/
 
-# Local environment/config
+# Local environment/config and credentials
 .env
 .env.*
 .envrc
@@ -31,8 +38,7 @@ htmlcov/
 id_rsa*
 id_ed25519*
 
-# Rust/Cargo build output
-target/
+# Experiment outputs (roots are rebuilt per run, never committed)
 artifacts/
 /tmp/
 

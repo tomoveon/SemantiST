@@ -53,8 +53,10 @@ def load_targets(manifest: Path = MANIFEST, selection: Path = SELECTION) -> tupl
     return roster, focus
 
 
-def make_matrix(manifest: Path = MANIFEST, selection: Path = SELECTION) -> list[Job]:
+def make_matrix(manifest: Path = MANIFEST, selection: Path = SELECTION,
+                *, include_paper_ablations: bool = False) -> list[Job]:
     roster, focus = load_targets(manifest, selection)
+    function_blocks = [item for item in roster if item["kind"] == "FUNCTION_BLOCK"]
     jobs: dict[str, Job] = {}
 
     def add(experiment: str, targets: list[dict], tool: str, configuration: str,
@@ -72,6 +74,13 @@ def make_matrix(manifest: Path = MANIFEST, selection: Path = SELECTION) -> list[
         add("core_ablation", roster, "semantist", configuration, 300)
     for configuration in ("single_frame", "ordinary_multiframe", "guided_multiframe"):
         add("multicycle", focus, "semantist", configuration, 300)
+    if include_paper_ablations:
+        # Dedicated paper ablations.  Keep the historical core_ablation and
+        # focus-sized multicycle matrix intact so old roots remain reproducible.
+        for configuration in ("full", "no_llm", "no_plan", "no_oracle", "no_stg"):
+            add("llm_ablation", roster, "semantist", configuration, 300)
+        for configuration in ("single_frame", "ordinary_multiframe", "guided_multiframe"):
+            add("multicycle_all", function_blocks, "semantist", configuration, 300)
     for tool in ("semantist", "icsquartz"):
         for duration in (300, 600):
             add("budget", focus, tool, "full", duration)
@@ -82,6 +91,12 @@ CONFIGURATIONS = {
     "full": {"llm": True, "no_symbolic": True},
     "improved": {"llm": True, "no_symbolic": True},
     "no_llm": {"llm": False, "no_symbolic": True},
+    # ``llm`` controls plan/seed import.  ``oracle`` controls both generated
+    # properties and the checked binary.  ``plan`` says that preparation must
+    # still freeze a plan package (needed by no_plan and no_oracle).
+    "no_plan": {"llm": False, "oracle": True, "plan": True, "no_symbolic": True},
+    "no_oracle": {"llm": True, "oracle": False, "properties": False,
+                   "plan": True, "no_symbolic": True},
     "no_stg": {"llm": True, "no_symbolic": True, "no_stg_guidance": True},
     "single_frame": {"llm": False, "no_symbolic": True,
                      "no_stg_guidance": True, "single_frame": True},

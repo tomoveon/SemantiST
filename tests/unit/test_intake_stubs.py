@@ -95,6 +95,26 @@ def test_stub_dependencies_are_included_transitively() -> None:
     assert _needed({"F"}, stubs) == ["F", "T_S"]
 
 
+def test_frozen_stub_files_merge_by_family(tmp_path: Path) -> None:
+    from compiler.intake.stubs.generate import write_per_library
+
+    definitions = tmp_path / "frozen"
+    definitions.mkdir()
+    for filename, name in (("codesys.json", "BASE"), ("codesys-supplemental.json", "EXTRA")):
+        entry = {"name": name, "declaration": f"FUNCTION {name} : BOOL\nEND_FUNCTION\n"}
+        (definitions / filename).write_text(json.dumps({"family": "codesys", "stubs": [entry]}),
+                                            encoding="utf-8")
+    needed = [gaps.Gap("codesys", name) for name in ("BASE", "EXTRA")]
+    for gap in needed:
+        gap.libraries.add("v/lib")
+    output = tmp_path / "per-library"
+    write_per_library(definitions, output, {"v/lib": ("codesys", tmp_path)},
+                      {gap.key: gap for gap in needed})
+    source = (output / "v" / "lib.st").read_text(encoding="utf-8")
+    assert "FUNCTION BASE : BOOL" in source
+    assert "FUNCTION EXTRA : BOOL" in source
+
+
 def test_build_messages_are_path_free() -> None:
     output = ("Builder error: /tmp/.tmpAb12/artifacts/x/work/build/lib.st.ll:61229:41: error: insertvalue operand "
               "and field disagree in type: '[81 x i8]' instead of '[31 x i8]'\n  %2 = insertvalue %H undef\n   ^\n")
@@ -214,6 +234,37 @@ def test_stub_compare_and_check_preserve_nested_library_paths(tmp_path: Path) ->
     paths = _sources(core / library, ["sub/unit.st"], {}, work)
     assert paths == [work / "sub" / "unit.st"]
     assert paths[0].is_file()
+
+
+def test_stub_compare_pairs_pous_at_original_lines(tmp_path: Path) -> None:
+    from compiler.intake.stubs.compare import compare
+
+    for run, line, accepted in (("core", 1, False), ("stubbed", 2, True)):
+        directory = tmp_path / run / "vendor" / "library"
+        normalized = directory / "normalized"
+        normalized.mkdir(parents=True)
+        (directory / "compatibility.json").write_text(json.dumps({"dialect": "iec"}), encoding="utf-8")
+        (directory / "compatibility-report.json").write_text(json.dumps({
+            "target_identity": {"source": {"file": "unit.st"}, "toolchain": {"rusty_revision": "pinned"}},
+            "units": [{"file": "unit.st", "line": line, "kind": "FUNCTION", "accepted": accepted}],
+        }), encoding="utf-8")
+        (normalized / "unit.st.sourcemap.json").write_text(json.dumps({"line_map": [1] * line}),
+                                                              encoding="utf-8")
+
+    result = compare(tmp_path / "core", tmp_path / "stubbed")
+    assert result["pous"]["total"]["paired"] == 1
+    assert result["pous"]["total"]["gained"] == 1
+    assert result["pous"]["total"]["libraries_gaining"] == 1
+    assert not result["pous"]["unmatched_core"]
+    assert not result["pous"]["fallbacks"]
+
+    report_path = tmp_path / "stubbed" / "vendor" / "library" / "compatibility-report.json"
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    report["target_identity"]["source"]["file"] = "different.st"
+    report_path.write_text(json.dumps(report), encoding="utf-8")
+    incompatible = compare(tmp_path / "core", tmp_path / "stubbed")["pous"]
+    assert incompatible["incompatible_libraries"] == [{"library": "vendor/library", "field": "source"}]
+    assert incompatible["total"].get("paired", 0) == 0
 
 
 def test_gap_context_carries_state_clock_boundaries_and_outputs(tmp_path: Path) -> None:

@@ -1,4 +1,4 @@
-"""Prepare, schedule, and summarize the six experiment comparisons."""
+"""Prepare, schedule, and summarize the experiment comparisons."""
 
 from __future__ import annotations
 
@@ -22,6 +22,12 @@ from fuzzer.llm.config import load_config
 from fuzzer.llm.retrieval import prepare_knowledge
 
 
+# Keep the two-CPU trial contract used by the frozen overall and ablation
+# results.  SemantiST's main native loop is single-threaded, so this is an
+# allocation/quota contract rather than a claim that every trial uses both CPUs.
+TRIAL_CPU_COUNT = 2
+
+
 def _physical_cpus(count: int) -> list[list[int]]:
     output = subprocess.run(["lscpu", "-p=CPU,CORE,SOCKET"], check=True,
                             capture_output=True, text=True).stdout
@@ -34,9 +40,10 @@ def _physical_cpus(count: int) -> list[list[int]]:
         if cpu in allowed:
             physical.setdefault((socket, core), cpu)
     available = list(physical.values())
-    if len(available) < count * 2:
-        raise RuntimeError(f"need {count * 2} distinct physical cores, have {len(available)}")
-    return [available[index * 2:index * 2 + 2] for index in range(count)]
+    if len(available) < count * TRIAL_CPU_COUNT:
+        raise RuntimeError(f"need {count * TRIAL_CPU_COUNT} distinct physical cores, have {len(available)}")
+    return [available[index * TRIAL_CPU_COUNT:index * TRIAL_CPU_COUNT + TRIAL_CPU_COUNT]
+            for index in range(count)]
 
 
 FORMAL_CPU_POOLS = {"semantist": list(range(0, 10)),
@@ -61,7 +68,8 @@ def _formal_cpu_pairs(tool: str) -> list[list[int]]:
             or len({topology.get(cpu) for cpu in requested}) != 10
             or None in {topology.get(cpu) for cpu in requested}):
         raise RuntimeError(f"{tool} requires ten available distinct physical CPUs: {requested}")
-    return [requested[index:index + 2] for index in range(0, 10, 2)]
+    return [requested[index:index + TRIAL_CPU_COUNT]
+            for index in range(0, len(requested), TRIAL_CPU_COUNT)]
 
 
 def _container_command(args: argparse.Namespace, action: str, *, cpu_ids: list[int],
@@ -164,7 +172,7 @@ def _select(args: argparse.Namespace) -> list[Job]:
                     item["seed"], item["online_seconds"], item["experiments"])
                 for item in records]
     else:
-        jobs = make_matrix()
+        jobs = make_matrix(include_paper_ablations=True)
     if args.experiment:
         jobs = [job for job in jobs if args.experiment in job.experiments]
     if args.targets:
@@ -361,7 +369,8 @@ def _run_target_waves(args: argparse.Namespace, jobs: list[Job],
 
 
 def _prepare(args: argparse.Namespace, jobs: list[Job], adapters: dict) -> None:
-    if any(job.tool == "semantist" and CONFIGURATIONS[job.configuration]["llm"]
+    if any(job.tool == "semantist" and CONFIGURATIONS[job.configuration].get(
+            "plan", CONFIGURATIONS[job.configuration]["llm"])
            for job in jobs):
         prepare_knowledge(args.root)
     semantist_targets = {job.target["id"]: job.target for job in jobs
@@ -421,7 +430,9 @@ def _prepare(args: argparse.Namespace, jobs: list[Job], adapters: dict) -> None:
     if any(code != 0 for code in external_results.values()):
         raise RuntimeError("baseline adapter builds failed; see logs/builds")
     plan_targets = {job.target["id"]: job.target for job in jobs
-                    if job.tool == "semantist" and CONFIGURATIONS[job.configuration]["llm"]}
+                    if job.tool == "semantist" and
+                    CONFIGURATIONS[job.configuration].get(
+                        "plan", CONFIGURATIONS[job.configuration]["llm"])}
     plan_items = []
     for target_id in plan_targets:
         if _plan_ready(args.root, target_id):
@@ -475,7 +486,8 @@ def _require_prepared(root: Path, jobs: list[Job]) -> None:
                     or metadata.get("oracle_equivalent") is not True
                     or not str(metadata.get("version") or "").strip()):
                 missing.add(f"build:{target_id}:{job.tool}")
-        elif CONFIGURATIONS[job.configuration]["llm"]:
+        elif CONFIGURATIONS[job.configuration].get(
+                "plan", CONFIGURATIONS[job.configuration]["llm"]):
             if not _plan_ready(root, target_id):
                 missing.add(f"plan:{target_id}")
     if missing:
@@ -515,7 +527,8 @@ def _validate_trial_request(root: Path, job: Job, request: dict) -> None:
     expected_build = (build_path(root, job.target["id"]) if job.tool == "semantist"
                       else root / "builds" / job.target["id"] / job.tool)
     expected_plan = (plan_path(root, job.target["id"])
-                     if job.tool == "semantist" and CONFIGURATIONS[job.configuration]["llm"] else None)
+                     if job.tool == "semantist" and CONFIGURATIONS[job.configuration].get(
+                         "plan", CONFIGURATIONS[job.configuration]["llm"]) else None)
     expected = {
         "build_package": str(expected_build.relative_to(root)),
         "common_replay_package": str(build_path(root, job.target["id"]).relative_to(root)),
@@ -525,8 +538,8 @@ def _validate_trial_request(root: Path, job: Job, request: dict) -> None:
     if any(request.get(key) != value for key, value in expected.items()):
         raise ValueError(f"trial request has inconsistent package or output paths: {job.job_id}")
     resources = request.get("resources") or {}
-    if (resources.get("cpu_count") != 2 or not resources.get("memory_limit")
-            or len(resources.get("cpu_ids") or []) != 2):
+    if (resources.get("cpu_count") != TRIAL_CPU_COUNT or not resources.get("memory_limit")
+            or len(resources.get("cpu_ids") or []) != TRIAL_CPU_COUNT):
         raise ValueError(f"trial request has incomplete CPU or memory allocation: {job.job_id}")
     mutation_mode = request.get("mutation_mode")
     if mutation_mode is not None and mutation_mode not in {
@@ -546,7 +559,8 @@ def main() -> int:
             sub.add_argument("--defer-summary", action="store_true",
                              help="leave summary generation to a separate command after concurrent runs")
         sub.add_argument("--root", type=Path, default=ROOT / "artifacts/experiments")
-        sub.add_argument("--experiment", choices=("overall", "core_ablation", "multicycle", "budget", "improvement"))
+        sub.add_argument("--experiment", choices=("overall", "core_ablation", "llm_ablation",
+                                                    "multicycle", "multicycle_all", "budget", "improvement"))
         sub.add_argument("--target")
         sub.add_argument("--targets", help="comma-separated target ids for an explicit bounded smoke set")
         sub.add_argument("--tool", choices=("semantist", "icsquartz", "aflpp"))
@@ -619,7 +633,8 @@ def main() -> int:
     print(f"selected {len(jobs)} unique search jobs")
     if args.command == "matrix":
         by_experiment = {name: sum(name in job.experiments for job in jobs)
-                         for name in ("overall", "core_ablation", "multicycle", "budget")}
+                         for name in ("overall", "core_ablation", "llm_ablation",
+                                      "multicycle", "multicycle_all", "budget")}
         print(json.dumps(by_experiment, sort_keys=True))
         return 0
     if args.command == "summary":
@@ -642,7 +657,8 @@ def main() -> int:
     matrix_file = args.root / "matrix.json"
     if not matrix_file.is_file():
         write_json(matrix_file, {"schema_version": "semantist.experiment-matrix/1",
-                                 "jobs": [job.as_dict() for job in make_matrix()]})
+                                 "jobs": [job.as_dict() for job in make_matrix(
+                                     include_paper_ablations=True)]})
     frozen_adapters = args.root / "adapters.json"
     if frozen_adapters.is_file():
         if json.loads(frozen_adapters.read_text(encoding="utf-8")) != adapters:
@@ -681,13 +697,15 @@ def main() -> int:
                                   args.root / "builds" / job.target["id"] / job.tool).relative_to(args.root)),
             "common_replay_package": str(build_path(args.root, job.target["id"]).relative_to(args.root)),
             "plan_package": (str(plan_path(args.root, job.target["id"]).relative_to(args.root))
-                             if job.tool == "semantist" and CONFIGURATIONS[job.configuration]["llm"]
+                             if job.tool == "semantist" and CONFIGURATIONS[job.configuration].get(
+                                 "plan", CONFIGURATIONS[job.configuration]["llm"])
                              else None),
             "output_dir": str(result_path(args.root, job).parent.relative_to(args.root)),
             "mutation_mode": args.mutation_mode,
             "semantic_ratio": args.semantic_ratio if args.semantic_ratio <= 1
                                else args.semantic_ratio / 100.0,
-            "resources": {"cpu_count": 2, "memory_limit": args.memory, "cpu_ids": []},
+            "resources": {"cpu_count": TRIAL_CPU_COUNT,
+                           "memory_limit": args.memory, "cpu_ids": []},
         }
         write_json(args.root / request, trial_request)
         items.append((job.job_id, ["run", "--request", str(request)],

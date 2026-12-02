@@ -1,7 +1,6 @@
 # External benchmark sources
 
-This directory contains five ICSQuartz-derived targets used by
-`benchmarks/defects/manifest.json`: three under `icsquartz/scan_cycle/` and two
-under `icsquartz/icsfuzz/`. The `compatibility/codesys-memory/` provider supplies
-their memory operations. Their test cases and expected triggers are defined in
-the defect-suite manifest. The source license is in `icsquartz/LICENSE`.
+The `compatibility/codesys-memory/` provider supplies the memory operations
+behind the CODESYS compatibility profile
+(`compiler/toolchain/compatibility/profiles/codesys-memory/`), the CODESYS
+normalize dialect, and the reporting origin classifier.

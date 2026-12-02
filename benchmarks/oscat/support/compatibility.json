@@ -3,6 +3,7 @@
   "name": "oscat_network_building",
   "dialect": "codesys",
   "profiles": [],
+  "structural_seeds": "structural-seeds.json",
   "library": {
     "normalized_sources": ["../../oscat_basic/source/oscat.st", "network_types.st"],
     "compatibility_sources": [

@@ -1,0 +1,58 @@
+diff --git a/src/resolver/generics.rs b/src/resolver/generics.rs
+--- a/src/resolver/generics.rs
++++ b/src/resolver/generics.rs
+@@ -43,14 +43,30 @@ impl TypeAnnotator<'_> {
+         //If generic add a generic annotation
+-        if let Some(DataTypeInformation::Generic { generic_symbol, .. }) = candidate {
++        if let Some(DataTypeInformation::Generic { generic_symbol, nature, .. }) = candidate {
+             let statement = match statement.get_stmt() {
+                 //The right side of the assignment is the source of truth
+                 AstStatement::Assignment(data) => &data.right,
+                 _ => statement,
+             };
+-            //Find the statement's type
+-            self.annotation_map
+-                .get_type(statement, self.index)
+-                .map(|it| (generic_symbol.as_str(), it.get_name()))
++            let inferred = self.annotation_map.get_type(statement, self.index)?;
++            // Arithmetic on a bit string can be inferred as a signed integer. For
++            // ANY_BIT use the bit-string operand's width, not the integer result's
++            // nature (which would make ROL/ROR fall back to BOOL).
++            let candidate = if *nature == TypeNature::Bit
++                && inferred.get_type_information().is_int()
++                && !inferred.has_nature(TypeNature::Bit, self.index)
++            {
++                if let AstStatement::BinaryExpression(binary) = statement.get_stmt() {
++                    self.annotation_map
++                        .get_type(&binary.left, self.index)
++                        .filter(|left| left.has_nature(TypeNature::Bit, self.index))
++                        .unwrap_or(inferred)
++                } else {
++                    inferred
++                }
++            } else {
++                inferred
++            };
++            Some((generic_symbol.as_str(), candidate.get_name()))
+         } else {
+             None
+         }
+diff --git a/tests/lit/single/arithmetic/rol_after_subtraction.st b/tests/lit/single/arithmetic/rol_after_subtraction.st
+new file mode 100644
+--- /dev/null
++++ b/tests/lit/single/arithmetic/rol_after_subtraction.st
+@@ -0,0 +1,13 @@
++// RUN: (%COMPILE %s && %RUN) | %CHECK %s
++// Arithmetic on bit strings passed to ANY_BIT retains each operand's width.
++FUNCTION main : DINT
++VAR
++    x : DWORD := DWORD#16#12345678;
++    b : BYTE := BYTE#16#A5;
++END_VAR
++    // CHECK: 297031288
++    printf('%u$N', ROL(ROR(x, 23) - 1, 23));
++    // CHECK: 157
++    printf('%u$N', ROL(ROR(b, 3) - 1, 3));
++    main := 0;
++END_FUNCTION
+

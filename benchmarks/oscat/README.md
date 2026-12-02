@@ -67,6 +67,20 @@ planner; the default campaign uses native semantic guidance without symbolic exe
 
 The Basic targets compile against the normalized OSCAT Basic project. Network
 and Building use the suite's normalized exports and typed compatibility stubs.
+
+Network targets also carry `support/structural-seeds.json`, a benchmark
+declaration of the minimal legal byte shapes that cold frames and coherent
+member mutations need for the suite's protocol-bearing aggregates (`IP_C`,
+`NETWORK_BUFFER_SHORT`, `NET_VAR_DATA`, `XML_CONTROL`, and the large `BUF`
+byte array of `XML_READER`). The engine applies whatever this file declares
+and holds no suite-specific names or byte constants; when the declaration is
+absent — for another ST library, or the Basic suite — the same types degrade
+to generic zero seeds. The file is named by the `structural_seeds` key of
+`support/compatibility.json`, copied into each build's bundle, and read by
+the Python campaign, the native engine, and the baseline adapters (whose
+cold-start seed files are built from the same declaration, so every tool
+starts from the identical declared shape). Editing it invalidates frozen
+build inputs, so reuse requires a new experiment root.
 The 100-target roster is a selection, not a completed validation result.
 For the formal `overall` experiment, see [the experiment runner](../experiments/README.md).
 It has 1,500 trials (100 targets, three tools, five seeds each), with 300 seconds
@@ -74,8 +88,10 @@ of online wall time per trial; the full deduplicated comparison matrix has
 3,000 jobs, and 600 seconds belongs only to the separate budget comparison.
 All three tools are built and all SemantiST plans frozen before any search;
 then SemantiST, AFL++ and ICSQuartz run as separate commands in one timestamped
-`artifacts/experiments/` root on the `/home` disk. They use physical CPU pools
-0-9, 10-19 and 20-29 respectively, two cores and 8 GiB per trial. The online
+`artifacts/experiments/` root on the `/home` disk. Every trial receives two
+physical CPU IDs and an 8 GiB container limit from its tool's pool. SemantiST's
+main search loop uses one native fuzzing worker; AFL++ and ICSQuartz retain
+their multi-worker two-core launchers. The online
 clock includes initialization and native search. Failed trials require
 inspection and `--retry-failed`; changed code requires a new image and root.
 Network and Building currently use approximate compatibility models. Report

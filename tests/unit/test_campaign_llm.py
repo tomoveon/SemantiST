@@ -146,7 +146,7 @@ class LlmTests(unittest.TestCase):
         self.assertEqual(frames[-1]["Start"], "1")
         self.assertGreaterEqual(len(frames), 4)
 
-    def test_member_plan_keeps_protocol_controls_in_aggregate_parent(self):
+    def test_member_plan_keeps_declared_protocol_state_in_aggregate_parent(self):
         abi = {"frame_fields": [{
             "name": "CTRL", "spec": {
                 "kind": "opaque", "name": "XML_CONTROL", "byte_size": 8,
@@ -159,10 +159,20 @@ class LlmTests(unittest.TestCase):
             },
         }], "shared_fields": []}
         plan = {"plan_id": "member", "actions": [{"op": "set", "inputs": {"CTRL.COMMAND": 1}}]}
-        validate_plan(plan, abi=abi, contract_id=None)
-        frames = expand_plan(plan, {}, abi)
+        # The parent's protocol starting state comes from the benchmark's
+        # structural-seeds declaration; a member plan writes only its own
+        # members and keeps the declared rest, with no plan-side rewriting.
+        seeds = {"schema_version": "semantist.structural-seeds/1.0.0",
+                 "structs": [{"type": "XML_CONTROL",
+                              "seed_members": {"COMMAND": 32769, "STOP_POS": 3}}]}
+        validate_plan(plan, abi=abi, contract_id=None, seeds=seeds)
+        frames = expand_plan(plan, {}, abi, seeds=seeds)
         raw = bytes.fromhex(frames[0]["CTRL"][2:])
-        self.assertEqual(raw[:4], b"\x01\x80\x03\x00")
+        self.assertEqual(raw[:4], b"\x01\x00\x03\x00")
+        # Without the declaration the parent starts from zeros.
+        frames = expand_plan(plan, {}, abi)
+        self.assertEqual(bytes.fromhex(frames[0]["CTRL"][2:]),
+                         b"\x01\x00\x00\x00\x00\x00\x00\x00")
 
     def test_member_array_plan_encodes_typed_bytes_in_aggregate_parent(self):
         byte = {"kind": "scalar", "name": "BYTE", "size": 1, "c_type": "uint8_t"}

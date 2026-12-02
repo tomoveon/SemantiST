@@ -79,6 +79,54 @@ class PipelineFunctionBlockRuntimeEnvTests(unittest.TestCase):
                 prepare_bundle(argparse.Namespace(no_symbolic=True), layout)
             self.assertFalse((layout.run_dir / "bundle" / "klee").exists())
 
+    def test_bundle_copies_declared_structural_seeds(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            layout = Layout.from_run_dir(root / "run", root / "build")
+            layout.mkdirs()
+            (layout.build / "bundle").mkdir(parents=True)
+            declaration = root / "seeds.json"
+            declaration.write_text(json.dumps({
+                "schema_version": "semantist.structural-seeds/1.0.0",
+                "structs": [{"type": "XML_CONTROL",
+                             "seed_members": {"COMMAND": 32769}}],
+            }), encoding="utf-8")
+            manifest = root / "compatibility.json"
+            manifest.write_text(json.dumps(
+                {"schema_version": "semantist.compatibility/1.1.0",
+                 "structural_seeds": "seeds.json"}), encoding="utf-8")
+
+            with patch("fuzzer.pipeline.core.write_goal_tasks"):
+                prepare_bundle(argparse.Namespace(
+                    no_symbolic=True, compatibility_manifest=manifest), layout)
+            copied = (layout.run_dir / "bundle" / "structural-seeds.json")
+            self.assertEqual(
+                json.loads(copied.read_text(encoding="utf-8"))["structs"][0]["type"],
+                "XML_CONTROL")
+
+            # A manifest without the key leaves the bundle free of declarations.
+            bare = root / "bare.json"
+            bare.write_text(json.dumps(
+                {"schema_version": "semantist.compatibility/1.1.0"}), encoding="utf-8")
+            empty_layout = Layout.from_run_dir(root / "run2", root / "build2")
+            empty_layout.mkdirs()
+            (empty_layout.build / "bundle").mkdir(parents=True)
+            with patch("fuzzer.pipeline.core.write_goal_tasks"):
+                prepare_bundle(argparse.Namespace(
+                    no_symbolic=True, compatibility_manifest=bare), empty_layout)
+            self.assertFalse(
+                (empty_layout.run_dir / "bundle" / "structural-seeds.json").exists())
+
+            # A declared-but-missing file is a build error, not a silent skip.
+            dangling = root / "dangling.json"
+            dangling.write_text(json.dumps(
+                {"schema_version": "semantist.compatibility/1.1.0",
+                 "structural_seeds": "absent.json"}), encoding="utf-8")
+            with patch("fuzzer.pipeline.core.write_goal_tasks"):
+                with self.assertRaisesRegex(FileNotFoundError, "absent.json"):
+                    prepare_bundle(argparse.Namespace(
+                        no_symbolic=True, compatibility_manifest=dangling), empty_layout)
+
     def test_build_timeout_must_be_positive(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

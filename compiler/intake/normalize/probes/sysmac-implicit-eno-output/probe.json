@@ -1,0 +1,1 @@
+{"rule": "sysmac-implicit-eno-output", "dialect": "sysmac", "reject_codes": ["E048"], "expected_output": "1 0\n"}

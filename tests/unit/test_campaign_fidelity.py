@@ -58,7 +58,8 @@ def test_startup_witnesses_defer_confirmation_until_review(tmp_path: Path) -> No
     campaign.metrics = _Metrics()
     campaign.model = SimpleNamespace(build=lambda frames: b"case")
     campaign.properties = [{"id": "bounds", "input": "X", "window": "N", "reset": "RST"}]
-    campaign._default_action_frame = lambda abi: {"X": "0", "N": "0", "RST": "0"}
+    campaign._structural_seeds = {}
+    campaign._default_action_frame = lambda abi, seeds=None: {"X": "0", "N": "0", "RST": "0"}
     campaign._probe_with_deadline = lambda testcase, **kwargs: Observation(0, False, "")
     campaign._classify_testcase = lambda observation, testcase, **kwargs: (
         {"oracle": "output_invariant", "property_id": "bounds"}

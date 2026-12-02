@@ -19,7 +19,8 @@ pub fn semantic_mutation_ratio() -> f64 {
 // Rust goal-directed stage.  It plans canonical frame sequences, submits them
 // to the LibAFL executor through PrefixCachingExecutor, and records goal hits.
 // All constants come from the execution bundle (STG literals, task thresholds,
-// ABI types); there are no target- or suite-specific templates here.
+// ABI types) and from the bundle's optional structural-seeds.json, which the
+// benchmark uses to declare suite-specific protocol shapes as data.
 
 
 #[derive(Clone, Debug)]
@@ -787,6 +788,12 @@ impl V3GoalStage {
                 return false;
             }
         }
+        // No-STG runs keep the native prefix pool coverage-only, so task
+        // distance, state and semantic novelty prefixes are never replayed.
+        // Reject them before persisting: the frame and index writes used to
+        // happen first, leaving one file per "novel" tick on disk with
+        // reuse_count 0 while the retained-prefix cap never filled.
+        if self.no_stg_guidance && !matches!(source, "coverage" | "solver") { return false; }
         let prefix_id = format!("p-{}", self.next_prefix_number);
         self.next_prefix_number += 1;
         let parent_id = self.parent_for(&input);
@@ -848,9 +855,6 @@ impl V3GoalStage {
                     .expect("failed to append KLEE prefix queue record");
             }
         }
-        // Keep the KLEE handoff above, but do not let task distance, state or
-        // semantic novelty populate the coverage-only native prefix pool.
-        if self.no_stg_guidance && !matches!(source, "coverage" | "solver") { return false; }
         self.prefixes.push(V3Prefix { prefix_id, parent_id, task_id: self.active_task_id.clone(),
                                       input, path, distance, source, uses: 0 });
         true
@@ -923,7 +927,7 @@ impl V3GoalStage {
     fn default_frame(&self) -> Frame {
         let mut values = BTreeMap::new();
         for entry in self.bundle.abi.action_fields() {
-            values.insert(entry.name.clone(), default_for_named(&entry.name, &entry.spec));
+            values.insert(entry.name.clone(), default_for_named(&self.bundle.seeds, &entry.name, &entry.spec));
         }
         Frame::new(0, values, None)
     }
@@ -1199,7 +1203,7 @@ impl V3GoalStage {
         let index = self.below(fields.len() as u64) as usize;
         let field = fields[index].clone();
         let current = shared.get(&field.name).cloned()
-            .unwrap_or_else(|| default_for_named(&field.name, &field.spec));
+            .unwrap_or_else(|| default_for_named(&self.bundle.seeds, &field.name, &field.spec));
         if self.raw_operator_selected() {
             // VAR_IN_OUT values are expanded into every action frame. Reuse
             // the first matching frame cache instead of decoding the shared
@@ -1262,7 +1266,7 @@ impl V3GoalStage {
         let index = self.below(fields.len() as u64) as usize;
         let field = fields[index].clone();
         let current = frame.values.get(&field.name).cloned()
-            .unwrap_or_else(|| default_for_named(&field.name, &field.spec));
+            .unwrap_or_else(|| default_for_named(&self.bundle.seeds, &field.name, &field.spec));
         if self.raw_operator_selected() {
             let cached = frame.cached_raw_bytes(&field.name, &current).map(ToOwned::to_owned);
             if cached.is_some() {
@@ -1971,32 +1975,15 @@ fn collect_struct_members<'a>(
     }
 }
 
-fn interesting_named_scalar_bytes(
+fn boundary_scalar_bytes(
     stage: &mut V3GoalStage,
-    name: &str,
     spec: &V3Spec,
     size: usize,
 ) -> Vec<u8> {
     let (minimum, maximum) = integer_bounds(spec).unwrap_or((0, 0));
     let mut choices = vec![0i128, 1, 2, 3, -1, minimum, maximum];
-    let lower = name.to_ascii_lowercase();
     if spec.name.eq_ignore_ascii_case("BOOL") {
         choices = vec![0, 1, 3, 0x7f, 0x80, 0xff];
-    }
-    if lower.contains("command") {
-        choices.extend([0x8000, 0x8001, 0x7fff]);
-    }
-    if lower.contains("state") {
-        choices.extend([0, 1, 2, 3, 0xff]);
-    }
-    if lower.contains("error") {
-        choices.extend([0, 1, 2, 0xff]);
-    }
-    if lower.contains("size") || lower.contains("count") {
-        choices.extend([0, 1, 2, 3, 4, 63, 64, 65, 255, 256, 4095, 4096]);
-    }
-    if lower.contains("index") || lower.contains("start") || lower.contains("stop") {
-        choices.extend([-1, 0, 1, 2, 3, 255, 256, 4095, 4096]);
     }
     let choice = choices[stage.below(choices.len() as u64) as usize];
     let mut encoded = vec![0u8; size];
@@ -2015,71 +2002,52 @@ fn mutate_structured_member(stage: &mut V3GoalStage, root_name: &str, spec: &V3S
     // A length-only mutation is often harmless until the matching protocol
     // header and payload are present. Keep a small fraction of mutations as
     // coherent ABI-object boundaries so the target sees the same bytes in one
-    // execution, without making the normal seed permanently malformed.
-    let coherent_rate = if spec.name.eq_ignore_ascii_case("XML_CONTROL") {
-        // The XML boundary requires three fields in one mutation.  Keep this
-        // combination common enough for short campaigns while leaving the
-        // general aggregate operators dominant for other types.
-        2
-    } else {
-        8
-    };
+    // execution, without making the normal seed permanently malformed.  The
+    // coherent member set and its rate are benchmark declarations
+    // (structural-seeds.json), not engine constants.
+    let seeds = stage.bundle.seeds.clone();
+    let rule = seeds.struct_rule(&spec.name);
+    let coherent_rate = rule.and_then(|rule| rule.coherent_rate).unwrap_or(8);
     if stage.below(coherent_rate) == 0 {
-        let mut set_member = |suffix: &str, value: &[u8]| {
-            let Some((offset, size, _, _)) = members.iter().find(|(_, _, name, _)|
-                name.to_ascii_lowercase().ends_with(&suffix.to_ascii_lowercase())) else { return };
-            let start = *offset;
-            let end = start.saturating_add(*size).min(bytes.len());
-            if start >= end { return; }
-            let target = &mut bytes[start..end];
-            target.fill(0);
-            let count = value.len().min(target.len());
-            target[..count].copy_from_slice(&value[..count]);
-        };
-        if spec.name.eq_ignore_ascii_case("NETWORK_BUFFER_SHORT") {
-            // Keep the loop long enough to cross the physical 256-byte
-            // BUFFER object, while using a low byte value so the target's
-            // DEV/KEY pointer writes do not turn the persistent stop field
-            // into an unrelated scan-budget loop.
-            set_member(".size", &257u16.to_le_bytes());
-            if let Some((offset, size, _, _)) = members.iter().find(|(_, _, name, _)|
-                name.to_ascii_lowercase().ends_with(".buffer")) {
+        if let Some(rule) = rule.filter(|rule| !rule.coherent_members.is_empty() || !rule.coherent_fill.is_empty()) {
+            let mut set_member = |suffix: &str, value: &[u8]| {
+                let Some((offset, size, _, _)) = members.iter().find(|(_, _, name, _)|
+                    name.to_ascii_lowercase().ends_with(&suffix.to_ascii_lowercase())) else { return };
                 let start = *offset;
                 let end = start.saturating_add(*size).min(bytes.len());
-                if start < end { bytes[start..end].fill(1); }
+                if start >= end { return; }
+                let target = &mut bytes[start..end];
+                target.fill(0);
+                let count = value.len().min(target.len());
+                target[..count].copy_from_slice(&value[..count]);
+            };
+            for (suffix, value) in &rule.coherent_members {
+                match value {
+                    SeedValue::Int(number) => {
+                        let raw = number.to_le_bytes();
+                        set_member(suffix, &raw);
+                    }
+                    SeedValue::Hex(hex) => {
+                        if let Some(payload) = seed_hex_bytes(hex) {
+                            set_member(suffix, &payload);
+                        }
+                    }
+                }
+            }
+            for (suffix, fill) in &rule.coherent_fill {
+                if let Some((offset, size, _, _)) = members.iter().find(|(_, _, name, _)|
+                    name.to_ascii_lowercase().ends_with(&suffix.to_ascii_lowercase())) {
+                    let start = *offset;
+                    let end = start.saturating_add(*size).min(bytes.len());
+                    if start < end {
+                        bytes[start..end].fill(*fill as u8);
+                    }
+                }
             }
             return;
         }
-        if spec.name.eq_ignore_ascii_case("NET_VAR_DATA") {
-            set_member(".state", &[2]);
-            set_member(".error_id", &[0]);
-            set_member(".buf_size", &128u16.to_le_bytes());
-            set_member(".r_buf.size", &65u16.to_le_bytes());
-            set_member(".r_buf.buffer", &[1, 0x20, 0x41]);
-            return;
-        }
-        if spec.name.eq_ignore_ascii_case("XML_CONTROL") {
-            // XML_READER indexes BUF through STOP_POS inclusively.  Keep the
-            // command active and place the stop exactly one byte past the
-            // physical 4096-byte buffer so the native oracle sees the
-            // protocol boundary in one coherent input.
-            set_member(".command", &0x8000u16.to_le_bytes());
-            set_member(".start_pos", &[0, 0]);
-            set_member(".stop_pos", &4096u16.to_le_bytes());
-            return;
-        }
     }
-    let total_weight = members.iter().map(|(_, _, name, _)| struct_member_weight(name)).sum::<u64>();
-    let mut pick = stage.below(total_weight.max(1));
-    let mut selected = 0;
-    for (index, (_, _, name, _)) in members.iter().enumerate() {
-        let weight = struct_member_weight(name);
-        if pick < weight {
-            selected = index;
-            break;
-        }
-        pick -= weight;
-    }
+    let selected = stage.below(members.len() as u64) as usize;
     let (offset, size, name, member) = &members[selected];
     let offset = *offset;
     let size = *size;
@@ -2090,7 +2058,6 @@ fn mutate_structured_member(stage: &mut V3GoalStage, root_name: &str, spec: &V3S
     let end = offset.saturating_add(size).min(bytes.len());
     let target = &mut bytes[offset..end];
     let lower_path = name.to_ascii_lowercase();
-    let leaf_name = name.rsplit('.').next().unwrap_or(name);
     if member.kind == "array" {
         let element_size = member
             .element
@@ -2100,10 +2067,17 @@ fn mutate_structured_member(stage: &mut V3GoalStage, root_name: &str, spec: &V3S
             .max(1) as usize;
         if element_size <= target.len() {
             let count = target.len() / element_size;
-            let element = if lower_path.contains("mailbox") && count > 0 && stage.below(2) == 0 {
-                // The source array is 1-based, but the generated ABI array is
-                // zero-based and the target's MAILBOX[1] reads element 0.
-                0
+            // A declared seed element records which physical element the
+            // target actually reads (the source array is 1-based, the ABI
+            // array is 0-based), so prefer it half the time.
+            let declared_element = rule.and_then(|rule| {
+                rule.seed_elements
+                    .iter()
+                    .find(|(key, _)| path_matches_key(&lower_path, key))
+                    .map(|(_, element)| *element as usize)
+            });
+            let element = if declared_element.is_some() && count > 0 && stage.below(2) == 0 {
+                declared_element.unwrap()
             } else {
                 stage.below(count.max(1) as u64) as usize
             };
@@ -2112,7 +2086,7 @@ fn mutate_structured_member(stage: &mut V3GoalStage, root_name: &str, spec: &V3S
             let slice = &mut target[start..finish];
             if let Some(element_spec) = member.element.as_deref() {
                 if element_spec.kind == "scalar" {
-                    let value = interesting_named_scalar_bytes(stage, name, element_spec, slice.len());
+                    let value = boundary_scalar_bytes(stage, element_spec, slice.len());
                     slice.copy_from_slice(&value[..slice.len()]);
                     return;
                 }
@@ -2123,52 +2097,26 @@ fn mutate_structured_member(stage: &mut V3GoalStage, root_name: &str, spec: &V3S
         }
     }
     if member.kind == "scalar" {
-        let value = interesting_named_scalar_bytes(stage, name, member, target.len());
+        let value = boundary_scalar_bytes(stage, member, target.len());
         target.copy_from_slice(&value[..target.len()]);
     } else {
-        let payload = if spec.name.eq_ignore_ascii_case("NETWORK_BUFFER_SHORT")
-            && leaf_name.eq_ignore_ascii_case("BUFFER") {
-            Some(&b"A,A\r\n"[..])
-        } else if lower_path.ends_with(".network_buffer_short.buffer")
-            || (root_name.eq_ignore_ascii_case("NETWORK_BUFFER_SHORT") && leaf_name.eq_ignore_ascii_case("BUFFER")) {
-            Some(&b"A,A\r\n"[..])
-        } else if lower_path.ends_with(".r_buf.buffer") || lower_path.ends_with("r_buf.buffer") {
-            // NET_VAR_BUFFER consumes the header's size byte into BUF_OUT.
-            Some(&[0x01, 0x20, 0x41][..])
-        } else if lower_path.ends_with(".s_buf.buffer") || lower_path.ends_with("s_buf.buffer") {
-            Some(&[0x01, 0x20, 0x40][..])
-        } else {
-            None
-        };
+        // Preferred leaf payloads are benchmark declarations; undeclared
+        // members fall through to the generic byte patterns below.
+        let payload = rule
+            .and_then(|rule| {
+                rule.mutation_payloads
+                    .iter()
+                    .find(|(key, _)| path_matches_key(&lower_path, key))
+                    .and_then(|(_, hex)| seed_hex_bytes(hex))
+            });
         if let Some(pattern) = payload {
             let count = pattern.len().min(target.len());
             target[..count].copy_from_slice(&pattern[..count]);
-        } else if lower_path.contains("buffer") || lower_path.contains("payload") || lower_path.contains("data") {
-            let patterns: &[&[u8]] = &[&[0x00], &[0x01], &[0x03], &[0x0a, 0x0d], &[0x2c], &[0x7f, 0x80, 0xff]];
-            let pattern = patterns[stage.below(patterns.len() as u64) as usize];
-            let index = stage.below(target.len().max(1) as u64) as usize;
-            let count = pattern.len().min(target.len().saturating_sub(index));
-            target[index..index + count].copy_from_slice(&pattern[..count]);
         } else {
             let index = stage.below(target.len().max(1) as u64) as usize;
             target[index] = [0x00, 0x01, 0x03, 0x0a, 0x0d, 0x2c, 0x7f, 0x80, 0xff]
                 [stage.below(9) as usize];
         }
-    }
-}
-
-fn struct_member_weight(name: &str) -> u64 {
-    let lower = name.to_ascii_lowercase();
-    if ["size", "state", "error", "index", "command", "start", "stop", "count", "mode", "enable", "mailbox"]
-        .iter().any(|key| lower.contains(key))
-    {
-        8
-    } else if ["buf", "buffer", "data", "path", "value", "payload"]
-        .iter().any(|key| lower.contains(key))
-    {
-        2
-    } else {
-        1
     }
 }
 
@@ -2253,7 +2201,7 @@ pub fn load_seeds(dir: &Path, bundle: &V3Bundle) -> Vec<V3Input> {
                 continue;
             }
             if let Some(value) = primed.shared.get(&entry.name)
-                .and_then(|value| structural_seed_value(&entry.name, &entry.spec, value))
+                .and_then(|value| structural_seed_value(&bundle.seeds, &entry.name, &entry.spec, value))
             {
                 primed.shared.insert(entry.name.clone(), value);
                 changed = true;
@@ -2265,7 +2213,7 @@ pub fn load_seeds(dir: &Path, bundle: &V3Bundle) -> Vec<V3Input> {
                     continue;
                 }
                 if let Some(value) = frame.values.get(&entry.name)
-                    .and_then(|value| structural_seed_value(&entry.name, &entry.spec, value))
+                    .and_then(|value| structural_seed_value(&bundle.seeds, &entry.name, &entry.spec, value))
                 {
                     frame.set_raw_value(entry.name.clone(), value, Vec::new());
                     changed = true;
@@ -2284,7 +2232,7 @@ pub fn load_seeds(dir: &Path, bundle: &V3Bundle) -> Vec<V3Input> {
 /// testcase remains in the queue with its exact raw bytes; this sibling gives
 /// aggregate parsers their ABI-sized storage while preserving every supplied
 /// prefix byte at the same offset.
-fn structural_seed_value(name: &str, spec: &V3Spec, value: &str) -> Option<String> {
+fn structural_seed_value(seeds: &StructuralSeeds, name: &str, spec: &V3Spec, value: &str) -> Option<String> {
     let capacity = spec.byte_size.or(spec.size)? as usize;
     if capacity == 0 {
         return None;
@@ -2293,7 +2241,7 @@ fn structural_seed_value(name: &str, spec: &V3Spec, value: &str) -> Option<Strin
     if raw.len() >= capacity {
         return None;
     }
-    let mut bytes = raw_hex_bytes(&default_for_named(name, spec))?;
+    let mut bytes = raw_hex_bytes(&default_for_named(seeds, name, spec))?;
     bytes.resize(capacity, 0);
     bytes[..raw.len()].copy_from_slice(&raw);
     Some(encode_hex_bytes(&bytes))
@@ -2302,7 +2250,7 @@ fn structural_seed_value(name: &str, spec: &V3Spec, value: &str) -> Option<Strin
 fn normalize_structured_values(bundle: &V3Bundle, values: &mut BTreeMap<String, String>) {
     for entry in bundle.abi.action_fields() {
         if let Some(value) = values.get(&entry.name)
-            .and_then(|value| structural_seed_value(&entry.name, &entry.spec, value))
+            .and_then(|value| structural_seed_value(&bundle.seeds, &entry.name, &entry.spec, value))
         {
             values.insert(entry.name.clone(), value);
         }
@@ -2327,7 +2275,7 @@ pub fn serialize(bundle: &V3Bundle, frames: &[Frame], shared: &BTreeMap<String, 
                 .values
                 .get(&field.name)
                 .cloned()
-                .unwrap_or_else(|| default_for_named(&field.name, &field.spec));
+                .unwrap_or_else(|| default_for_named(&bundle.seeds, &field.name, &field.spec));
             out.push_str(&format!("{}.{},{},{}\n", index, field.name, type_token(&field.spec), value));
         }
         if let Some(dt) = frame.dt_ns {
@@ -2406,6 +2354,7 @@ mod v3_stage_tests {
             tasks: V3Tasks { schema_version: "x".into(), contract_id: None, target: None, single_cycle: false, unknown_cycle_effects: false, tasks: vec![] },
             contract_id: "c".into(),
             scan_period_ns: 10,
+            seeds: StructuralSeeds::default(),
         }
     }
 
@@ -2446,7 +2395,11 @@ mod v3_stage_tests {
                 },
             ],
         };
-        let value = structural_seed_value("CTRL", &spec, "0x0080").unwrap();
+        let declared: StructuralSeeds = serde_json::from_str(
+            r#"{"structs": [{"type": "XML_CONTROL",
+                            "seed_members": {"COMMAND": 32769, "STOP_POS": 3}}]}"#,
+        ).unwrap();
+        let value = structural_seed_value(&declared, "CTRL", &spec, "0x0080").unwrap();
         let bytes = raw_hex_bytes(&value).unwrap();
         assert_eq!(bytes.len(), 8);
         assert_eq!(&bytes[..2], &[0x00, 0x80]);
@@ -2458,6 +2411,7 @@ mod v3_stage_tests {
         let seeds = root.join("seeds");
         fs::create_dir_all(&seeds).unwrap();
         let mut target = bundle();
+        target.seeds = declared;
         target.abi.shared_fields.push(V3Field {
             name: "CTRL".into(), offset: Some(0), size: Some(8), c_name: "ctrl".into(),
             block_kind: "VAR_IN_OUT".into(), spec: spec.clone(),
@@ -3300,6 +3254,11 @@ mod v3_stage_tests {
             ],
         };
         let mut stage = stage(false, false);
+        // The coherent boundary set and its higher rate are declarations.
+        stage.bundle.seeds = serde_json::from_str(
+            r#"{"structs": [{"type": "XML_CONTROL", "coherent_rate": 2,
+                            "coherent_members": {"COMMAND": 32768, "START_POS": 0, "STOP_POS": 4096}}]}"#,
+        ).unwrap();
         let mut bytes = vec![0u8; 6];
         let mut found = false;
         for _ in 0..512 {

@@ -138,7 +138,8 @@ def _campaign(tmp_path: Path):
                               f"0.VALUE,DINT,{frames[-1]['VALUE']}\n".encode()),
         _source_excerpt=lambda task: {"text": "VALUE := VALUE + 1;"},
         _llm_controllable_fields=lambda abi, allowed: ABI["frame_fields"],
-        _default_action_frame=lambda abi: {"VALUE": "0"},
+        _default_action_frame=lambda abi, seeds=None: {"VALUE": "0"},
+        _structural_seeds={},
         _abi_like=lambda: TargetAbi("FUNCTION", "RENAMED_CALCULATOR",
                                    [Param("VALUE", scalar_spec("DINT"), "VAR_INPUT")]),
         _probe_with_deadline=lambda testcase, **kwargs:

@@ -1,11 +1,14 @@
 {
   "schema_version": "semantist.dialect-profile/1.0.0",
   "id": "sysmac",
-  "version": 3,
+  "version": 6,
   "family": "sysmac",
   "description": "Omron Sysmac Studio and KEYENCE KV (JiecLib generated sources)",
   "rules": [
+    "sysmac-implicit-eno-output",
+    "sysmac-implicit-eno-call",
     "sysmac-en-eno-call",
+    "sysmac-function-temp-constant",
     "var-block-constant",
     "array-initializer-brackets",
     "standard-name-collision-rename",

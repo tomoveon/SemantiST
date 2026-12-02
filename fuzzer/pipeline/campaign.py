@@ -13,9 +13,9 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping
 
-from fuzzer.corpus.frames import Frame, TestCase, canonicalize_raw, parse_testcase
+from fuzzer.corpus.frames import Frame, TestCase, canonicalize_raw, cold_action_frame, parse_testcase
 from fuzzer.pipeline.metrics import Metrics
 from fuzzer.pipeline.probe import Observation, classify, is_finding_candidate, probe
 from fuzzer.pipeline.properties import evaluate_properties, load_properties
@@ -116,6 +116,10 @@ class Campaign:
         self.st_file = Path(st_file)
         self.config = config or {}
         _normalize_ablations(self.config)
+        # Benchmark-declared structural seeds: protocol shapes for aggregate
+        # frame fields live in the run bundle as data, not in this module.
+        from fuzzer.corpus.frames import load_structural_seeds
+        self._structural_seeds = load_structural_seeds(self.bundle / "structural-seeds.json")
         self.properties = load_properties(self.config.get("property_file"), function)
         generated_file = self.config.get("generated_oracle_file")
         generated_document = (json.loads(Path(generated_file).read_text(encoding="utf-8"))
@@ -589,7 +593,7 @@ class Campaign:
             return
         abi = json.loads((self.bundle / "abi.json").read_text(encoding="utf-8"))
         names = {entry["name"].upper(): entry["name"] for entry in abi.get("frame_fields", [])}
-        base = self._default_action_frame(abi)
+        base = self._default_action_frame(abi, self._structural_seeds)
         for spec in self.properties[:4]:
             value, window, reset = (spec[key].upper() for key in ("input", "window", "reset"))
             if not {value, window, reset}.issubset(names) or time.monotonic() >= self.engine_deadline:
@@ -714,37 +718,15 @@ class Campaign:
         return result
 
     @staticmethod
-    def _default_action_frame(abi: dict[str, Any]) -> dict[str, str]:
+    def _default_action_frame(abi: dict[str, Any],
+                              seeds: Mapping[str, Any] | None = None) -> dict[str, str]:
         """Build a cold frame from every controllable ABI action field.
 
-        VAR_IN_OUT fields are represented in ``shared_fields`` but are still
-        per-frame actions.  Keeping this rule in one place prevents LLM and
-        symbolic cold starts from silently dropping scan-cycle inputs.
+        See ``fuzzer.corpus.frames.cold_action_frame``; this delegates so the
+        campaign and every other cold-start consumer (symbolic startup,
+        property witnesses, baseline seed files) share one implementation.
         """
-        entries = list(abi.get("frame_fields", []))
-        seen = {entry.get("name") for entry in entries}
-        entries.extend(
-            entry for entry in abi.get("shared_fields", [])
-            if entry.get("block_kind") == "VAR_IN_OUT" and entry.get("name") not in seen
-        )
-        from fuzzer.corpus.frames import default_for_spec, structured_default_for_spec
-        values: dict[str, str] = {}
-        for entry in entries:
-            name = entry.get("name")
-            if not name:
-                continue
-            spec = entry.get("spec") or {}
-            # XML_READER's buffer is a byte array, but an all-zero cold value
-            # leaves its state machine in an unbounded search loop. A minimal
-            # empty element is a valid structural seed; later byte operators
-            # still own arbitrary payload exploration.
-            if name.upper() == "BUF" and spec.get("kind") in {"array", "opaque"}:
-                values[name] = "0x3c612f3e"
-            elif spec.get("kind") in {"opaque", "array"} and spec.get("members"):
-                values[name] = structured_default_for_spec(name, spec)
-            else:
-                values[name] = default_for_spec(spec)
-        return values
+        return cold_action_frame(abi, seeds)
 
     @staticmethod
     def _shared_records_for_frames(abi: dict[str, Any], frames: list[dict[str, str]]) -> str:
@@ -1442,7 +1424,7 @@ class Campaign:
 
         abi = json.loads((self.bundle / "abi.json").read_text(encoding="utf-8"))
         goal_tasks = json.loads((self.bundle / "goal-tasks.json").read_text(encoding="utf-8"))
-        base_frame = self._default_action_frame(abi)
+        base_frame = self._default_action_frame(abi, self._structural_seeds)
         shared_records = self._shared_records_for_frames(abi, [base_frame])
         attempted = 0
         # A caller-provided zero is a real budget: do not silently turn it

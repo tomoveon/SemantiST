@@ -1,0 +1,26 @@
+{
+ "schema_version": "semantist.environment-stubs/1.0.0",
+ "family": "pcworx",
+ "stubs": [
+  {
+   "name": "BIT_LOAD_W",
+   "kind": "FUNCTION",
+   "category": "pure",
+   "evidence": "documentation",
+   "source": "manual",
+   "declaration": "FUNCTION BIT_LOAD_W : WORD\nVAR_INPUT\n    IN : WORD;\n    VAL : BOOL;\n    POS : INT;\nEND_VAR\nIF VAL THEN\n    BIT_LOAD_W := IN OR SHL(WORD#1, POS);\nELSE\n    BIT_LOAD_W := IN AND NOT SHL(WORD#1, POS);\nEND_IF;\nEND_FUNCTION\n",
+   "note": "Port of the original OSCAT Basic 2.74 BIT_LOAD_W body in rusty_compatibility/02_CODESYS23/原始库文件/源码/oscat-libs-archive/OSCAT_BASIC_LIB/ARCHIVE/rel274/oscat274.txt.",
+   "verified": "compile"
+  },
+  {
+   "name": "SHL_BYTE",
+   "kind": "FUNCTION",
+   "category": "pure",
+   "evidence": "call_sites",
+   "source": "manual",
+   "declaration": "FUNCTION SHL_BYTE : BYTE\nVAR_INPUT\n    IN : BYTE;\n    N : INT;\nEND_VAR\nSHL_BYTE := SHL(IN, N);\nEND_FUNCTION\n",
+   "note": "PC WORX typed BYTE left shift, paired with the existing SHR_BYTE wrapper. Shift-count edge behavior has not been checked against a vendor runtime.",
+   "verified": "compile"
+  }
+ ]
+}

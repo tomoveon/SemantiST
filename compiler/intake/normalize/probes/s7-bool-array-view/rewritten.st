@@ -4,8 +4,8 @@ VAR_INPUT
     flag : BOOL;
 END_VAR
 VAR_OUTPUT
-    tx : DWORD;
-    (* at_tx AT tx : ARRAY[0..31] OF BOOL; *)
+    tx, spare : DWORD;
+    (* at_tx AT tx : ARRAY [0..31] OF BOOL; *)
     status : BYTE;
     (* bits AT status : ARRAY[0..7] OF BOOL; *)
     low : BOOL;

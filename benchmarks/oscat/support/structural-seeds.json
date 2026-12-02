@@ -1,0 +1,57 @@
+{
+  "schema_version": "semantist.structural-seeds/1.0.0",
+  "description": "Benchmark-declared structural seeds for the OSCAT Network support types. Each entry records the minimal legal byte shape a cold frame needs so an aggregate's parser or state machine is actually entered, plus the coherent member sets a mutation needs to present several protocol fields in one execution. This file is data about the library under test: the engine applies whatever is declared and contains no suite-specific names or values; raw-byte mutation still owns every byte after the seed. Member maps are keyed by ABI member-path suffix (case-insensitive).",
+  "structs": [
+    {
+      "type": "IP_C",
+      "comment": "IRTRANS_DECODE reads IP_C.MAILBOX[1]; the ABI lowers the 1-based source array to a zero-based element, so MAILBOX[1] is the first physical byte. Seed that byte and prefer element 0 when mutating so the compare path is reachable.",
+      "seed_bytes": {"MAILBOX": "0x01"},
+      "seed_elements": {"MAILBOX": 0}
+    },
+    {
+      "type": "NETWORK_BUFFER_SHORT",
+      "comment": "SIZE=5 admits the 'A,A\\r\\n' record into a cold execution. The coherent set crosses the physical 256-byte BUFFER (SIZE=257) with a low fill byte so the target's DEV/KEY pointer writes do not turn the persistent stop field into an unrelated scan-budget loop.",
+      "seed_members": {"SIZE": 5},
+      "seed_payloads": {"BUFFER": "0x412c410d0a"},
+      "mutation_payloads": {"BUFFER": "0x412c410d0a"},
+      "coherent_members": {"SIZE": 257},
+      "coherent_fill": {"BUFFER": 1}
+    },
+    {
+      "type": "NET_VAR_DATA",
+      "comment": "NET_VAR_BUFFER consumes R_BUF.BUFFER's length into BUF_OUT[1..64]: the header 01 20 41 keeps the protocol coherent while exercising the first out-of-bounds length at 65 bytes. STATE=2 selects the read side, which exercises the nested receive buffer. The coherent set mirrors the cold seed so one mutation presents the full record.",
+      "seed_members": {
+        "STATE": 2,
+        "ERROR_ID": 0,
+        "BUF_SIZE": 128,
+        "INDEX": 0,
+        "S_BUF.SIZE": 128,
+        "R_BUF.SIZE": 65
+      },
+      "seed_payloads": {"R_BUF.BUFFER": "0x012041"},
+      "mutation_payloads": {"R_BUF.BUFFER": "0x012041", "S_BUF.BUFFER": "0x012040"},
+      "coherent_members": {
+        "STATE": 2,
+        "ERROR_ID": 0,
+        "BUF_SIZE": 128,
+        "R_BUF.SIZE": 65,
+        "R_BUF.BUFFER": "0x012041"
+      }
+    },
+    {
+      "type": "XML_CONTROL",
+      "comment": "XML_READER indexes BUF through STOP_POS inclusively. COMMAND bit 15 starts a parse cycle; the cold seed stops at the minimal element end (STOP_POS=3) while the coherent set places the stop exactly one byte past the physical 4096-byte buffer (STOP_POS=4096) so the native oracle sees the protocol boundary in one coherent input. The XML boundary requires three fields in one mutation, so the coherent rate is raised from the default 8 to 2 to keep that combination reachable in short campaigns while aggregate operators stay dominant.",
+      "seed_members": {"COMMAND": 32769, "START_POS": 0, "STOP_POS": 3},
+      "coherent_members": {"COMMAND": 32768, "START_POS": 0, "STOP_POS": 4096},
+      "coherent_rate": 2
+    }
+  ],
+  "frame_fields": [
+    {
+      "field": "BUF",
+      "comment": "XML_READER's NW_BUF_LONG is a large byte array; an all-zero cold value leaves its state machine in an unbounded search loop. A minimal empty element is a valid structural seed, and later byte operators still own arbitrary payload exploration.",
+      "min_bytes": 1024,
+      "seed_bytes": "0x3c612f3e"
+    }
+  ]
+}

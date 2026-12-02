@@ -322,6 +322,128 @@ impl V3Layout {
     }
 }
 
+/// One benchmark-declared struct rule from `structural-seeds.json`.
+///
+/// Member maps are keyed by ABI member path suffix (case-insensitive), so
+/// `"R_BUF.BUFFER"` matches any leaf whose path ends in `r_buf.buffer`.
+/// Byte-sequence values are canonical `0x...` hex strings; scalar member
+/// values are plain integers.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StructRule {
+    /// ABI type name this rule applies to (matched case-insensitively).
+    #[serde(rename = "type")]
+    pub type_name: String,
+    /// Free-form documentation; the engine ignores it.
+    #[serde(default)]
+    pub comment: Option<String>,
+    /// Scalar member values written by the structural seed (cold frame).
+    #[serde(default)]
+    pub seed_members: BTreeMap<String, SeedValue>,
+    /// Byte sequences written at aggregate member offsets by the structural
+    /// seed (array members such as MAILBOX).
+    #[serde(default)]
+    pub seed_bytes: BTreeMap<String, String>,
+    /// Buffer payloads written by the structural seed (non-scalar leaves).
+    #[serde(default)]
+    pub seed_payloads: BTreeMap<String, String>,
+    /// Preferred element index when mutating declared array members.
+    #[serde(default)]
+    pub seed_elements: BTreeMap<String, u64>,
+    /// Leaf payloads preferred when mutating declared buffer members.
+    #[serde(default)]
+    pub mutation_payloads: BTreeMap<String, String>,
+    /// Member set applied atomically by a coherent mutation.
+    #[serde(default)]
+    pub coherent_members: BTreeMap<String, SeedValue>,
+    /// Members filled with one byte value by a coherent mutation.
+    #[serde(default)]
+    pub coherent_fill: BTreeMap<String, u64>,
+    /// Inverse rate of coherent mutations (1 in N structured mutations);
+    /// defaults to 8 when unset.
+    #[serde(default)]
+    pub coherent_rate: Option<u64>,
+}
+
+/// A declared member value: an integer for scalars, `0x...` hex bytes for
+/// byte sequences.  The integer variant is i64 because serde's untagged
+/// buffering does not support 128-bit integers.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(untagged)]
+pub enum SeedValue {
+    Int(i64),
+    Hex(String),
+}
+
+/// One frame-field rule: a field name whose declared seed bytes keep a cold
+/// execution finite when the field is at least `min_bytes` large.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FrameFieldRule {
+    pub field: String,
+    /// Free-form documentation; the engine ignores it.
+    #[serde(default)]
+    pub comment: Option<String>,
+    #[serde(default)]
+    pub min_bytes: u64,
+    /// Canonical `0x...` hex prefix written into the zero-filled field.
+    pub seed_bytes: String,
+}
+
+/// Benchmark-declared structural seeds, loaded from the optional bundle file
+/// `structural-seeds.json`.
+///
+/// The file is data about the library under test: which ABI struct types
+/// carry protocol-like records and which minimal byte shape lets a cold
+/// execution enter the record's parser or state machine.  The engine applies
+/// whatever is declared; an absent file leaves every aggregate at the generic
+/// zero seed.  No struct type, field name, or byte value is fixed in code.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StructuralSeeds {
+    /// Declaration version; the bundle loader requires the exact supported
+    /// value before deserializing.
+    #[serde(default)]
+    pub schema_version: Option<String>,
+    /// Free-form documentation; the engine ignores it.
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub structs: Vec<StructRule>,
+    #[serde(default)]
+    pub frame_fields: Vec<FrameFieldRule>,
+}
+
+impl StructuralSeeds {
+    pub fn struct_rule(&self, type_name: &str) -> Option<&StructRule> {
+        self.structs
+            .iter()
+            .find(|rule| rule.type_name.eq_ignore_ascii_case(type_name))
+    }
+
+    /// Seed bytes for a frame field at least `min_bytes` large.
+    pub fn frame_field_seed(&self, field: &str, byte_size: usize) -> Option<Vec<u8>> {
+        for rule in &self.frame_fields {
+            if rule.field.eq_ignore_ascii_case(field) && byte_size as u64 >= rule.min_bytes {
+                return raw_hex_bytes(&rule.seed_bytes);
+            }
+        }
+        None
+    }
+}
+
+/// True when `member_path` (lowercased) ends with the declared key
+/// (lowercased).  Keys are member-path suffixes so nested members match
+/// regardless of the field name they live under.
+fn path_matches_key(member_path: &str, key: &str) -> bool {
+    member_path.to_ascii_lowercase().ends_with(&key.to_ascii_lowercase())
+}
+
+/// Decode a declared `0x...` byte sequence; `None` reports a malformed value.
+fn seed_hex_bytes(text: &str) -> Option<Vec<u8>> {
+    raw_hex_bytes(text)
+}
+
 #[derive(Clone, Debug)]
 pub struct V3Bundle {
     pub dir: PathBuf,
@@ -330,6 +452,7 @@ pub struct V3Bundle {
     pub tasks: V3Tasks,
     pub contract_id: String,
     pub scan_period_ns: u64,
+    pub seeds: StructuralSeeds,
 }
 
 impl V3Bundle {
@@ -399,6 +522,28 @@ impl V3Bundle {
             .and_then(Value::as_u64)
             .filter(|value| *value > 0)
             .ok_or_else(|| "execution-contract.json.time.scan_period_ns must be a positive integer".to_string())?;
+        // The file is optional: without it every aggregate stays at the
+        // generic zero seed.  A malformed or unsupported declaration fails
+        // the load so benchmark data errors surface immediately.
+        let seeds = match fs::read(dir.join("structural-seeds.json")) {
+            Ok(raw) => {
+                let document: Value = serde_json::from_slice(&raw)
+                    .map_err(|e| format!("structural-seeds.json: {e}"))?;
+                require_fields(&document, "structural-seeds.json", &["schema_version"])?;
+                let version = document
+                    .get("schema_version")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                if version != "semantist.structural-seeds/1.0.0" {
+                    return Err(format!(
+                        "structural-seeds.json.schema_version must be semantist.structural-seeds/1.0.0, got {version:?}"
+                    ));
+                }
+                serde_json::from_value(document)
+                    .map_err(|e| format!("structural-seeds.json: {e}"))?
+            }
+            Err(_) => StructuralSeeds::default(),
+        };
         Ok(Self {
             dir: dir.to_path_buf(),
             abi,
@@ -406,13 +551,14 @@ impl V3Bundle {
             tasks,
             contract_id,
             scan_period_ns,
+            seeds,
         })
     }
 
     pub fn schema(&self) -> FrameSchema {
         let mut schema = FrameSchema::default();
         for entry in self.abi.action_fields() {
-            schema.frame_defaults.insert(entry.name.clone(), default_for_named(&entry.name, &entry.spec));
+            schema.frame_defaults.insert(entry.name.clone(), default_for_named(&self.seeds, &entry.name, &entry.spec));
             schema.frame_types.insert(entry.name.clone(), type_token(&entry.spec));
             if entry.spec.kind == "scalar" {
                 schema.frame_scalar_width.insert(entry.name.clone(), entry.spec.size.unwrap_or(1) as usize);
@@ -488,24 +634,21 @@ pub fn type_token(spec: &V3Spec) -> String {
     }
 }
 
-pub fn default_for_named(name: &str, spec: &V3Spec) -> String {
-    // XML_READER consumes a large byte buffer until STOP_POS.  A minimal
-    // well-formed element keeps a cold native execution finite; raw mutation
-    // still owns every byte after this structural seed.
-    if spec.kind == "array"
-        && name.eq_ignore_ascii_case("BUF")
-        && spec.byte_size.or(spec.size).unwrap_or(0) >= 1024
-    {
-        let size = spec.byte_size.or(spec.size).unwrap_or(0) as usize;
-        let mut bytes = vec![0u8; size];
-        bytes[..4].copy_from_slice(b"<a/>");
-        return encode_hex_bytes(&bytes);
-    }
-    if (spec.kind == "opaque" || spec.kind == "array") && !spec.members.is_empty() {
-        let size = spec.byte_size.or(spec.size).unwrap_or(0) as usize;
-        if size > 0 {
+pub fn default_for_named(seeds: &StructuralSeeds, name: &str, spec: &V3Spec) -> String {
+    // A declared frame field (for example a large byte buffer consumed until
+    // a stop position) gets its benchmark-declared prefix over zeros; raw
+    // mutation still owns every byte after this structural seed.
+    let size = spec.byte_size.or(spec.size).unwrap_or(0) as usize;
+    if (spec.kind == "array" || spec.kind == "opaque") && size > 0 {
+        if let Some(seed) = seeds.frame_field_seed(name, size) {
             let mut bytes = vec![0u8; size];
-            prime_structured_bytes(name, spec, &mut bytes);
+            let count = seed.len().min(size);
+            bytes[..count].copy_from_slice(&seed[..count]);
+            return encode_hex_bytes(&bytes);
+        }
+        if !spec.members.is_empty() {
+            let mut bytes = vec![0u8; size];
+            prime_structured_bytes(seeds, name, spec, &mut bytes);
             return encode_hex_bytes(&bytes);
         }
     }
@@ -525,10 +668,15 @@ pub fn default_for(spec: &V3Spec) -> String {
     "0x00".to_string()
 }
 
-/// Seed protocol-like aggregate controls without constraining later raw
-/// mutation. The rules use ABI member names and sizes only, so they apply to
-/// any compatible structure and do not encode a target-specific testcase.
-pub fn prime_structured_bytes(parent: &str, spec: &V3Spec, bytes: &mut [u8]) {
+/// Write the declared structural seed for one aggregate into `bytes`.
+///
+/// Everything written comes from `structural-seeds.json` via the rule whose
+/// `type` matches this aggregate's ABI type name: declared array bytes
+/// (including the 1-based source array lowered to the zero-based ABI element,
+/// such as MAILBOX[1] at the member offset), declared buffer payloads, and
+/// declared scalar member values.  Members without a declaration stay zero,
+/// and later raw mutation is still free to clear or corrupt every byte.
+pub fn prime_structured_bytes(seeds: &StructuralSeeds, parent: &str, spec: &V3Spec, bytes: &mut [u8]) {
     fn put(bytes: &mut [u8], offset: usize, size: usize, value: i128) {
         if size == 0 || offset >= bytes.len() || offset + size > bytes.len() {
             return;
@@ -537,13 +685,20 @@ pub fn prime_structured_bytes(parent: &str, spec: &V3Spec, bytes: &mut [u8]) {
         let count = size.min(raw.len());
         bytes[offset..offset + count].copy_from_slice(&raw[..count]);
     }
-    let root_type = spec.name.to_ascii_lowercase();
+    fn write_bytes(bytes: &mut [u8], offset: usize, payload: &[u8]) {
+        if offset >= bytes.len() || payload.is_empty() {
+            return;
+        }
+        let count = payload.len().min(bytes.len() - offset);
+        bytes[offset..offset + count].copy_from_slice(&payload[..count]);
+    }
+    let rule = seeds.struct_rule(&spec.name);
     fn visit(
         parent: &str,
         members: &[V3StructMember],
         base: usize,
         bytes: &mut [u8],
-        root_type: &str,
+        rule: Option<&StructRule>,
     ) {
         for member in members {
             let offset = base.saturating_add(member.offset as usize);
@@ -553,62 +708,54 @@ pub fn prime_structured_bytes(parent: &str, spec: &V3Spec, bytes: &mut [u8]) {
             } else {
                 format!("{parent}.{}", member.name)
             };
-            let lower = member.name.to_ascii_lowercase();
             if !member.spec.members.is_empty() {
-                visit(&path, &member.spec.members, offset, bytes, root_type);
+                visit(&path, &member.spec.members, offset, bytes, rule);
                 continue;
             }
-            if member.spec.kind == "array" && lower == "mailbox" {
-                // ST arrays with a lower bound of 1 are lowered to a
-                // zero-based ABI array.  The generated LLVM accesses
-                // MAILBOX[1] at the first physical byte, so seed the ABI
-                // element at the member offset rather than source index 1.
-                if size > 0 && offset < bytes.len() {
-                    bytes[offset] = 1;
-                }
-                continue;
-            }
+            let lower_path = path.to_ascii_lowercase();
             if member.spec.kind != "scalar" {
-                if lower == "buffer" && offset < bytes.len() {
-                    let payload: &[u8] = if root_type.contains("network_buffer_short") {
-                        b"A,A\r\n"
-                    } else if path.to_ascii_lowercase().contains(".r_buf.") {
-                        // NET_VAR_BUFFER consumes this length into BUF_OUT[1..64].
-                        // Keep the protocol header coherent while exercising the
-                        // first out-of-bounds length at 65 bytes.
-                        &[0x01, 0x20, 0x41]
-                    } else if parent.to_ascii_lowercase().ends_with("r_buf") {
-                        b"<a/>"
-                    } else {
-                        &[0]
-                    };
-                    let count = payload.len().min(bytes.len() - offset);
-                    bytes[offset..offset + count].copy_from_slice(&payload[..count]);
+                if let Some(rule) = rule {
+                    // Declared array bytes first (the mailbox-style element
+                    // seed), then declared buffer payloads.
+                    if let Some((_, hex)) = rule
+                        .seed_bytes
+                        .iter()
+                        .find(|(key, _)| path_matches_key(&lower_path, key))
+                    {
+                        if let Some(payload) = seed_hex_bytes(hex) {
+                            write_bytes(bytes, offset, &payload);
+                        }
+                        continue;
+                    }
+                    if let Some((_, hex)) = rule
+                        .seed_payloads
+                        .iter()
+                        .find(|(key, _)| path_matches_key(&lower_path, key))
+                    {
+                        if let Some(payload) = seed_hex_bytes(hex) {
+                            write_bytes(bytes, offset, &payload);
+                        }
+                    }
                 }
                 continue;
             }
-            let value = match lower.as_str() {
-                "command" => Some(0x8001),
-                "state" => Some(2),
-                "error_id" => Some(0),
-                "buf_size" => Some(128),
-                "size" => Some(if root_type.contains("network_buffer_short") {
-                    5
-                } else if path.to_ascii_lowercase().contains("r_buf") {
-                    65
-                } else {
-                    128
-                }),
-                "index" | "start_pos" => Some(0),
-                "stop_pos" => Some(3),
-                _ => None,
-            };
-            if let Some(value) = value {
-                put(bytes, offset, size, value);
+            if let Some((_, value)) = rule.and_then(|rule| {
+                rule.seed_members
+                    .iter()
+                    .find(|(key, _)| path_matches_key(&lower_path, key))
+            }) {
+                match value {
+                    SeedValue::Int(value) => put(bytes, offset, size, i128::from(*value)),
+                    SeedValue::Hex(hex) => {
+                        if let Some(payload) = seed_hex_bytes(hex) {
+                            write_bytes(bytes, offset, &payload);
+                        }
+                    }
+                }
             }
         }
     }
-    visit(parent, &spec.members, 0, bytes, &root_type);
+    visit(parent, &spec.members, 0, bytes, rule);
 }
 
 pub fn integer_bounds(spec: &V3Spec) -> Option<(i128, i128)> {
@@ -966,7 +1113,7 @@ fn execute_frame(bundle: &V3Bundle, index: usize, value: &Frame, frame: &mut [u8
     for field in bundle.abi.action_fields() {
         let current = value.values.get(&field.name)
             .cloned()
-            .unwrap_or_else(|| default_for_named(&field.name, &field.spec));
+            .unwrap_or_else(|| default_for_named(&bundle.seeds, &field.name, &field.spec));
         // Raw seeds and byte mutations are already decoded when the Frame is
         // built. Keep that representation through the native hot path for
         // every field kind; only legacy textual values need type encoding.
@@ -1029,7 +1176,7 @@ fn frame_records(bundle: &V3Bundle, index: usize, frame: &Frame) -> String {
             .values
             .get(&field.name)
             .cloned()
-            .unwrap_or_else(|| default_for_named(&field.name, &field.spec));
+            .unwrap_or_else(|| default_for_named(&bundle.seeds, &field.name, &field.spec));
         out.push_str(&format!("{}.{},{},{}\n", index, field.name, type_token(&field.spec), value));
     }
     if let Some(dt) = frame.dt_ns {
@@ -1151,10 +1298,18 @@ mod v3_tests {
             size: Some(20), count: None, byte_size: Some(20), length: None,
             element: None, members: vec![mailbox],
         };
+        // The declaration seeds the first physical byte of MAILBOX (the
+        // source-level index 1); without it the aggregate stays zero.
+        let seeds: StructuralSeeds = serde_json::from_str(
+            r#"{"structs": [{"type": "IP_C", "seed_bytes": {"MAILBOX": "0x01"}}]}"#,
+        ).unwrap();
         let mut bytes = vec![0u8; 20];
-        prime_structured_bytes("IP_C", &spec, &mut bytes);
+        prime_structured_bytes(&seeds, "IP_C", &spec, &mut bytes);
         assert_eq!(bytes[4], 1);
         assert_eq!(bytes[5], 0);
+        let mut generic = vec![0u8; 20];
+        prime_structured_bytes(&StructuralSeeds::default(), "IP_C", &spec, &mut generic);
+        assert!(generic.iter().all(|&byte| byte == 0));
     }
 
     #[test]
@@ -1164,10 +1319,34 @@ mod v3_tests {
             size: Some(4096), count: Some(4096), byte_size: Some(4096), length: None,
             element: None, members: Vec::new(),
         };
-        let value = default_for_named("BUF", &spec);
+        let seeds: StructuralSeeds = serde_json::from_str(
+            r#"{"frame_fields": [{"field": "BUF", "min_bytes": 1024, "seed_bytes": "0x3c612f3e"}]}"#,
+        ).unwrap();
+        let value = default_for_named(&seeds, "BUF", &spec);
         let bytes = raw_hex_bytes(&value).unwrap();
         assert_eq!(bytes.len(), 4096);
         assert_eq!(&bytes[..4], b"<a/>");
+        // An undeclared field of the same shape stays at the generic default.
+        assert_eq!(default_for_named(&seeds, "OTHER", &spec), "0x00");
+        assert_eq!(default_for_named(&StructuralSeeds::default(), "BUF", &spec), "0x00");
+    }
+
+    #[test]
+    fn benchmark_structural_seeds_declaration_parses() {
+        // Guards schema drift of the real benchmark declaration file.
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../benchmarks/oscat/support/structural-seeds.json");
+        let Ok(raw) = fs::read(&path) else {
+            return; // engine-only checkouts may exclude the benchmark tree
+        };
+        let seeds: StructuralSeeds = serde_json::from_slice(&raw)
+            .unwrap_or_else(|error| panic!("structural-seeds.json: {error}"));
+        assert!(seeds.struct_rule("XML_CONTROL").is_some());
+        assert!(seeds.struct_rule("NET_VAR_DATA").is_some());
+        assert!(seeds.struct_rule("NETWORK_BUFFER_SHORT").is_some());
+        assert!(seeds.struct_rule("IP_C").is_some());
+        assert!(seeds.frame_field_seed("BUF", 4096).is_some());
+        assert!(seeds.frame_field_seed("BUF", 64).is_none());
     }
 
     #[test]
@@ -1195,10 +1374,8 @@ mod v3_tests {
         assert!(parse_testcase("0.Counter,UINT,65536\n", &bundle.schema()).is_err());
     }
 
-    #[test]
-    fn bundle_loader_rejects_missing_exchange_fields_instead_of_defaulting() {
-        let root = std::env::temp_dir().join(format!("v3-bundle-load-{}-{}", std::process::id(), current_nanos()));
-        fs::create_dir_all(&root).unwrap();
+    fn write_minimal_bundle(root: &Path) {
+        fs::create_dir_all(root).unwrap();
         fs::write(root.join("abi.json"), serde_json::json!({
             "schema_version": "semantist.abi/1.0.0",
             "target": {"name": "F", "kind": "FUNCTION", "instance_size": 0},
@@ -1217,6 +1394,12 @@ mod v3_tests {
             "schema_version": "semantist.execution-contract/1.0.0",
             "contract_id": "contract-1", "time": {"scan_period_ns": 10},
         }).to_string()).unwrap();
+    }
+
+    #[test]
+    fn bundle_loader_rejects_missing_exchange_fields_instead_of_defaulting() {
+        let root = std::env::temp_dir().join(format!("v3-bundle-load-{}-{}", std::process::id(), current_nanos()));
+        write_minimal_bundle(&root);
 
         let valid = V3Bundle::load(&root, Path::new("target")).unwrap();
         assert_eq!(valid.scan_period_ns, 10);
@@ -1226,6 +1409,45 @@ mod v3_tests {
         fs::write(root.join("abi.json"), abi.to_string()).unwrap();
         let error = V3Bundle::load(&root, Path::new("target")).unwrap_err().to_string();
         assert!(error.contains("abi.json missing required field frame_fields"), "{error}");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn bundle_loader_reads_structural_seeds_declaration_when_present() {
+        let root = std::env::temp_dir().join(format!(
+            "v3-bundle-seeds-{}-{}",
+            std::process::id(),
+            current_nanos()
+        ));
+        // Without a declaration the bundle degrades to zero seeds.
+        write_minimal_bundle(&root);
+        let plain = V3Bundle::load(&root, Path::new("target")).unwrap();
+        assert!(plain.seeds.struct_rule("XML_CONTROL").is_none());
+
+        // With one, the loader parses it from disk and rejects other versions.
+        fs::write(
+            root.join("structural-seeds.json"),
+            r#"{"schema_version": "semantist.structural-seeds/1.0.0",
+                "structs": [{"type": "XML_CONTROL",
+                             "seed_members": {"COMMAND": 32769, "STOP_POS": 3}}]}"#,
+        )
+        .unwrap();
+        let seeded = V3Bundle::load(&root, Path::new("target")).unwrap();
+        let rule = seeded.seeds.struct_rule("XML_CONTROL").unwrap();
+        assert_eq!(
+            rule.seed_members.get("COMMAND"),
+            Some(&SeedValue::Int(32769))
+        );
+
+        fs::write(
+            root.join("structural-seeds.json"),
+            r#"{"schema_version": "semantist.structural-seeds/2.0.0"}"#,
+        )
+        .unwrap();
+        let error = V3Bundle::load(&root, Path::new("target"))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("semantist.structural-seeds/1.0.0"), "{error}");
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -1246,6 +1468,7 @@ mod v3_tests {
             tasks: V3Tasks { schema_version: "x".into(), contract_id: None, target: None, single_cycle: false, unknown_cycle_effects: false, tasks: vec![] },
             contract_id: "c".into(),
             scan_period_ns: 10,
+            seeds: StructuralSeeds::default(),
         }
     }
 }

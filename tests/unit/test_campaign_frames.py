@@ -1,4 +1,5 @@
 import unittest
+from pathlib import Path
 
 from compiler.harness.abi import Param, TargetAbi, TypeSpec, scalar_spec
 from compiler.harness.semantist_adapter import testcase_to_raw as encode_raw_frame
@@ -8,10 +9,38 @@ from fuzzer.corpus.frames import (
     build_testcase,
     canonicalize,
     fnv1a64,
+    frame_field_seed,
+    load_structural_seeds,
     parse_testcase,
     parse_time_literal,
     structured_default_for_spec,
 )
+
+# Mirrors the OSCAT Network declaration in
+# benchmarks/oscat/support/structural-seeds.json for the unit tests below.
+OSCAT_STRUCTURAL_SEEDS = {
+    "schema_version": "semantist.structural-seeds/1.0.0",
+    "structs": [
+        {"type": "IP_C", "seed_bytes": {"MAILBOX": "0x01"}, "seed_elements": {"MAILBOX": 0}},
+        {"type": "NETWORK_BUFFER_SHORT",
+         "seed_members": {"SIZE": 5},
+         "seed_payloads": {"BUFFER": "0x412c410d0a"},
+         "mutation_payloads": {"BUFFER": "0x412c410d0a"},
+         "coherent_members": {"SIZE": 257}, "coherent_fill": {"BUFFER": 1}},
+        {"type": "NET_VAR_DATA",
+         "seed_members": {"STATE": 2, "ERROR_ID": 0, "BUF_SIZE": 128, "INDEX": 0,
+                          "S_BUF.SIZE": 128, "R_BUF.SIZE": 65},
+         "seed_payloads": {"R_BUF.BUFFER": "0x012041"},
+         "mutation_payloads": {"R_BUF.BUFFER": "0x012041", "S_BUF.BUFFER": "0x012040"},
+         "coherent_members": {"STATE": 2, "ERROR_ID": 0, "BUF_SIZE": 128,
+                              "R_BUF.SIZE": 65, "R_BUF.BUFFER": "0x012041"}},
+        {"type": "XML_CONTROL",
+         "seed_members": {"COMMAND": 32769, "START_POS": 0, "STOP_POS": 3},
+         "coherent_members": {"COMMAND": 32768, "START_POS": 0, "STOP_POS": 4096},
+         "coherent_rate": 2},
+    ],
+    "frame_fields": [{"field": "BUF", "min_bytes": 1024, "seed_bytes": "0x3c612f3e"}],
+}
 
 
 def abi():
@@ -176,9 +205,16 @@ class FrameTests(unittest.TestCase):
                  "spec": {"kind": "scalar", "name": "UINT", "size": 2}},
             ],
         }
-        value = structured_default_for_spec("CTRL", spec)
+        value = structured_default_for_spec("CTRL", spec, OSCAT_STRUCTURAL_SEEDS)
         self.assertEqual(bytes.fromhex(value[2:])[:6], b"\x01\x80\x00\x00\x03\x00")
         self.assertEqual(len(bytes.fromhex(value[2:])), 24)
+        # Without a declaration the same aggregate stays at the generic zero
+        # seed; the protocol shape is data, not code.
+        generic = structured_default_for_spec("CTRL", spec)
+        self.assertEqual(bytes.fromhex(generic[2:]), bytes(24))
+        other_type = dict(spec, name="OTHER_CONTROL")
+        self.assertEqual(bytes.fromhex(structured_default_for_spec(
+            "CTRL", other_type, OSCAT_STRUCTURAL_SEEDS)[2:]), bytes(24))
 
     def test_structured_defaults_seed_network_read_and_short_buffer_shape(self):
         short = {
@@ -190,7 +226,7 @@ class FrameTests(unittest.TestCase):
                  "spec": {"kind": "array", "name": "ARRAY OF BYTE", "byte_size": 8}},
             ],
         }
-        value = bytes.fromhex(structured_default_for_spec("R_BUF", short)[2:])
+        value = bytes.fromhex(structured_default_for_spec("R_BUF", short, OSCAT_STRUCTURAL_SEEDS)[2:])
         self.assertEqual(value[:2], b"\x05\x00")
         self.assertEqual(value[2:7], b"A,A\r\n")
 
@@ -205,7 +241,7 @@ class FrameTests(unittest.TestCase):
                                        "spec": {"kind": "array", "name": "ARRAY OF BYTE", "byte_size": 14}},
                                   ]}}],
         }
-        nested_bytes = bytes.fromhex(structured_default_for_spec("X", nested)[2:])
+        nested_bytes = bytes.fromhex(structured_default_for_spec("X", nested, OSCAT_STRUCTURAL_SEEDS)[2:])
         self.assertEqual(nested_bytes[:5], b"\x41\x00\x01\x20\x41")
 
         net = {
@@ -219,8 +255,66 @@ class FrameTests(unittest.TestCase):
                  "spec": {"kind": "scalar", "name": "UINT", "size": 2}},
             ],
         }
-        net_bytes = bytes.fromhex(structured_default_for_spec("X", net)[2:])
+        net_bytes = bytes.fromhex(structured_default_for_spec("X", net, OSCAT_STRUCTURAL_SEEDS)[2:])
         self.assertEqual(net_bytes[:4], b"\x02\x00\x80\x00")
+
+    def test_structured_defaults_seed_mailbox_element_for_one_based_arrays(self):
+        mailbox = {
+            "kind": "opaque", "name": "IP_C", "byte_size": 20,
+            "members": [{"name": "MAILBOX", "offset": 4, "size": 16,
+                         "spec": {"kind": "array", "name": "ARRAY OF BYTE",
+                                  "byte_size": 16}}],
+        }
+        value = bytes.fromhex(structured_default_for_spec("IP_C", mailbox,
+                                                          OSCAT_STRUCTURAL_SEEDS)[2:])
+        self.assertEqual(value[4], 1)
+        self.assertEqual(value[5], 0)
+        # Without the declaration the element stays unseeded.
+        generic = bytes.fromhex(structured_default_for_spec("IP_C", mailbox)[2:])
+        self.assertEqual(generic, bytes(20))
+
+    def test_frame_field_seed_requires_declared_field_and_min_size(self):
+        large = {"kind": "array", "name": "ARRAY OF BYTE", "byte_size": 4096}
+        small = {"kind": "array", "name": "ARRAY OF BYTE", "byte_size": 64}
+        self.assertEqual(frame_field_seed(OSCAT_STRUCTURAL_SEEDS, "BUF", large),
+                         "0x3c612f3e")
+        self.assertIsNone(frame_field_seed(OSCAT_STRUCTURAL_SEEDS, "BUF", small))
+        self.assertIsNone(frame_field_seed(OSCAT_STRUCTURAL_SEEDS, "OTHER", large))
+        self.assertIsNone(frame_field_seed(None, "BUF", large))
+        self.assertIsNone(frame_field_seed(OSCAT_STRUCTURAL_SEEDS, "BUF",
+                                           {"kind": "scalar", "name": "BYTE"}))
+
+    def test_load_structural_seeds_reads_the_benchmark_declaration(self):
+        path = Path(__file__).resolve().parents[2] / "benchmarks" / "oscat" / "support" / "structural-seeds.json"
+        if not path.is_file():
+            self.skipTest("benchmark declaration not present in this checkout")
+        document = load_structural_seeds(path)
+        rules = {rule["type"]: rule for rule in document["structs"]}
+        # The declaration must keep covering the four OSCAT network records.
+        self.assertEqual(rules["XML_CONTROL"]["seed_members"]["STOP_POS"], 3)
+        self.assertEqual(rules["XML_CONTROL"]["coherent_members"]["STOP_POS"], 4096)
+        self.assertEqual(rules["XML_CONTROL"]["coherent_rate"], 2)
+        self.assertEqual(rules["NET_VAR_DATA"]["seed_members"]["R_BUF.SIZE"], 65)
+        self.assertEqual(rules["NET_VAR_DATA"]["seed_payloads"]["R_BUF.BUFFER"], "0x012041")
+        self.assertEqual(rules["NETWORK_BUFFER_SHORT"]["seed_members"]["SIZE"], 5)
+        self.assertEqual(rules["IP_C"]["seed_bytes"]["MAILBOX"], "0x01")
+        self.assertEqual(rules["IP_C"]["seed_elements"]["MAILBOX"], 0)
+        self.assertEqual(document["frame_fields"][0]["field"], "BUF")
+        self.assertEqual(document["frame_fields"][0]["seed_bytes"], "0x3c612f3e")
+        self.assertEqual(frame_field_seed(document, "BUF",
+                                          {"kind": "array", "name": "A", "byte_size": 4096}),
+                         "0x3c612f3e")
+
+    def test_load_structural_seeds_rejects_unsupported_schema(self):
+        import json
+        import tempfile
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "structural-seeds.json"
+            path.write_text(json.dumps({"schema_version": "semantist.structural-seeds/0.9"}),
+                            encoding="utf-8")
+            with self.assertRaises(ValueError):
+                load_structural_seeds(path)
+            self.assertEqual(load_structural_seeds(Path(directory) / "absent.json"), {})
 
     def test_pointer_backing_bytes_accept_planner_spec_view(self):
         pointer = Param("P", _SpecView({"kind": "pointer", "name": "POINTER", "size": 8, "byte_size": 8}),

@@ -3,6 +3,8 @@
 .dockerignore
 docs
 paper
+temp
+codesys_results
 
 .venv
 __pycache__

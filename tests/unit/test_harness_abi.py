@@ -289,6 +289,28 @@ void FMT(void *result, void *s, int16_t n, void *pt) {
         self.assertEqual(generate_seed(abi), "0.default,REAL,0x00000000\n0.IDATE,DATE,0x0000000000000000\n")
 
 
+class GeneratorSeedTests(unittest.TestCase):
+    def test_seed_is_generic_for_any_function_and_parameter_names(self):
+        from compiler.harness.abi import Param, TargetAbi, TypeSpec, scalar_spec
+
+        string = TypeSpec("string", "STRING", c_type="uint8_t", size=1, length=10, align=1)
+        # INC2's X/D/L/U signature and FSTRING_TO_BYTE's IN input must get the
+        # same generic zero defaults as every other function: the generator
+        # holds no per-target seed values.
+        abi = TargetAbi("FUNCTION", "FSTRING_TO_BYTE", [
+            Param("IN", string, "VAR_INPUT"),
+            Param("X", scalar_spec("INT"), "VAR_INPUT"),
+            Param("D", scalar_spec("INT"), "VAR_INPUT"),
+            Param("L", scalar_spec("INT"), "VAR_INPUT"),
+            Param("U", scalar_spec("INT"), "VAR_INPUT"),
+        ])
+        self.assertEqual(
+            generate_seed(abi),
+            "0.IN,STRING,0x4100\n"
+            "0.X,INT,0x0000\n0.D,INT,0x0000\n"
+            "0.L,INT,0x0000\n0.U,INT,0x0000\n")
+
+
 class GeneratorCliTests(unittest.TestCase):
     def test_cli_writes_the_harness_and_seed_of_the_build(self):
         import json

@@ -9,8 +9,8 @@ the call sites, the signature inferred from them and the manual passages;
 image (``podman``), and the errors attributed to a stub go back to the LLM,
 for at most ``--max-rounds`` LLM rounds per stub. A stub that still fails is
 replaced by the signature inferred from the call sites when that one passes;
-otherwise it is dropped and the dependent POUs stay rejected. The frozen result has one
-JSON file per family; ``per-library/<vendor>/<library>.st`` holds the stubs
+otherwise it is dropped and the dependent POUs stay rejected. Frozen definitions may span
+multiple JSON files per family; ``per-library/<vendor>/<library>.st`` holds the stubs
 each library needs, for the intake's ``--stubs`` option.
 """
 
@@ -191,6 +191,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--batch", type=int, default=20)
     parser.add_argument("--budget", type=float, default=40.0)
     parser.add_argument("--offline", action="store_true", help="use cached LLM answers only")
+    parser.add_argument("--frozen-only", action="store_true",
+                        help="use existing frozen definitions without generation or LLM calls")
     args = parser.parse_args(argv)
     work = args.work.resolve()
     work.mkdir(parents=True, exist_ok=True)
@@ -201,6 +203,18 @@ def main(argv: list[str] | None = None) -> int:
     gaps = collect([(family, library, directory) for library, (family, directory) in sorted(library_dirs.items())])
     (work / "gaps.json").write_text(json.dumps([g.to_dict() for g in gaps.values()], ensure_ascii=False, indent=1)
                                     + "\n", encoding="utf-8")
+    if args.frozen_only:
+        out = work / "per-library"
+        write_per_library(args.library_out, out, library_dirs, gaps)
+        summary = {"mode": "frozen-only", "gaps": len(gaps),
+                   "per_library_files": len(list(out.rglob("*.st"))),
+                   "frozen_definitions": {
+                       path.stem: len(json.loads(path.read_text(encoding="utf-8"))["stubs"])
+                       for path in sorted(args.library_out.glob("*.json"))}}
+        (work / "summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=1) + "\n",
+                                           encoding="utf-8")
+        print(json.dumps(summary, indent=1))
+        return 0
     names: dict[str, set[str]] = collections.defaultdict(set)
     for gap in gaps.values():
         names[gap.family].add(gap.name)
@@ -354,7 +368,12 @@ def write_per_library(library_out: Path, out: Path, library_dirs: dict, gaps: di
     frozen = {}
     for path in sorted(library_out.glob("*.json")):
         data = json.loads(path.read_text(encoding="utf-8"))
-        frozen[data["family"]] = {s["name"].upper(): s["declaration"] for s in data["stubs"]}
+        family_stubs = frozen.setdefault(data["family"], {})
+        for stub in data["stubs"]:
+            name = stub["name"].upper()
+            if name in family_stubs:
+                raise ValueError(f"duplicate frozen stub {data['family']}:{name} in {path}")
+            family_stubs[name] = stub["declaration"]
     if out.exists():
         shutil.rmtree(out)  # a library that no longer needs stubs keeps no stale file
     needs: dict[str, set[str]] = collections.defaultdict(set)

@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import re
 import struct
-from typing import Any
+from typing import Any, Mapping
 
 from compiler.harness.abi import TargetAbi, frame_action_params
 from compiler.harness.contract import POINTER_STORAGE_CAPACITY
@@ -221,7 +221,8 @@ def _array_bytes(spec: dict[str, Any], value: list[Any]) -> bytes:
     return bytes(data)
 
 
-def _expand_aggregate_inputs(inputs: dict[str, Any], abi: dict[str, Any]) -> dict[str, Any]:
+def _expand_aggregate_inputs(inputs: dict[str, Any], abi: dict[str, Any],
+                            seeds: Mapping[str, Any] | None = None) -> dict[str, Any]:
     """Merge member assignments into fixed-size parent raw-byte fields."""
     layout = _aggregate_member_layout(abi)
     if not layout:
@@ -252,7 +253,7 @@ def _expand_aggregate_inputs(inputs: dict[str, Any], abi: dict[str, Any]) -> dic
             # A member-only plan gets a structural starting state so
             # protocol guards remain reachable. An explicit parent value,
             # including 0x00, still has exact precedence.
-            seeded = structured_default_for_spec(parent, spec)
+            seeded = structured_default_for_spec(parent, spec, seeds)
             initial = bytes.fromhex(seeded[2:]) if seeded.lower().startswith("0x") else b""
         capacity = int(spec.get("byte_size") or spec.get("size") or 0)
         if len(initial) > capacity:
@@ -262,14 +263,6 @@ def _expand_aggregate_inputs(inputs: dict[str, Any], abi: dict[str, Any]) -> dic
         if name not in layout:
             continue
         parent, offset, spec = layout[name]
-        # XML_CONTROL starts a parse cycle only when COMMAND bit 15 is set.
-        # Preserve the planner's command bits while carrying that structural
-        # enable bit into the aggregate bytes; later raw mutation may clear or
-        # flip it deliberately.
-        if (name.upper().startswith("CTRL.") and name.upper().endswith(".COMMAND")
-                and spec.get("kind") == "scalar" and not (
-                    isinstance(value, str) and value.lower().startswith("0x"))):
-            value = int(value) | 0x8000
         data = _member_bytes(spec, value)
         buffer = buffers.get(parent)
         if buffer is None or offset + len(data) > len(buffer):
@@ -350,6 +343,7 @@ def validate_plan(
     allowed_evidence_refs: set[str] | None = None,
     reachable_prefix_ids: set[str] | None = None,
     max_frames: int = MAX_FRAMES,
+    seeds: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     plan = normalize_plan(plan)
     reasons: list[str] = []
@@ -436,7 +430,7 @@ def validate_plan(
                     else:
                         reasons.append(f"{name} value outside its type domain")
             try:
-                _expand_aggregate_inputs(inputs, abi)
+                _expand_aggregate_inputs(inputs, abi, seeds)
             except PlanRejected as error:
                 reasons.append(str(error))
             if op == "set":
@@ -499,7 +493,7 @@ def validate_plan(
 def validate_plan_batch(
     batch: Any, *, abi: dict[str, Any], contract_id: str | None,
     tasks: dict[str, dict[str, Any]], seen_actions: set[str], max_plans: int,
-    max_frames: int = 128,
+    max_frames: int = 128, seeds: Mapping[str, Any] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Validate a planner response without discarding valid peers in a batch."""
     if not isinstance(batch, dict) or set(batch) != {"contract_id", "plans"}:
@@ -530,7 +524,7 @@ def validate_plan_batch(
                 abstraction_fields=set(task.get("abstraction_fields") or []),
                 allowed_evidence_refs=set(task.get("evidence_refs") or []),
                 reachable_prefix_ids=set(task.get("reachable_prefix_ids") or []),
-                max_frames=max_frames,
+                max_frames=max_frames, seeds=seeds,
             )
             key = json.dumps({"task_id": task_id, "start_from": plan.get("start_from"),
                               "actions": plan["actions"]}, sort_keys=True)
@@ -549,6 +543,7 @@ def expand_plan(
     abi: dict[str, Any],
     *,
     max_frames: int = MAX_FRAMES,
+    seeds: Mapping[str, Any] | None = None,
 ) -> list[dict[str, str]]:
     plan = normalize_plan(plan)
     fields = _field_map(abi)
@@ -558,7 +553,7 @@ def expand_plan(
     current = {**defaults, **base_frame}
 
     def apply(inputs: dict[str, Any]) -> None:
-        inputs = _expand_aggregate_inputs(inputs, abi)
+        inputs = _expand_aggregate_inputs(inputs, abi, seeds)
         for name, value in inputs.items():
             if isinstance(value, bool):
                 value = 1 if value else 0

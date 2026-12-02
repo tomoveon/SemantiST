@@ -57,11 +57,16 @@ def _semantist_trial(root: Path, job: Job, run_dir: Path,
     for seed in initial_seeds.glob(f"{_LEGACY_SOLVER_SEED_PREFIX}*.seed"):
         seed.unlink()
     flags = dict(CONFIGURATIONS[job.configuration])
-    # An LLM ablation still uses the same STG tasks and native execution path.
+    planning_enabled = bool(flags.get("llm"))
+    oracle_enabled = bool(flags.get("oracle", flags.get("llm")))
+    plan_required = bool(flags.get("plan", flags.get("llm")))
+    # The plan package is prepared independently from whether this trial
+    # imports its seeds.  This is what keeps no_plan's generated checker
+    # identical to full while removing only planning guidance.
     prepared = None
     plan = {}
     target_binary = build / "build" / "fuzz_target"
-    if flags["llm"]:
+    if plan_required:
         frozen_plan = plan_path(root, job.target["id"])
         plan_file = frozen_plan / "plan.json"
         if not plan_file.is_file():
@@ -71,17 +76,18 @@ def _semantist_trial(root: Path, job: Job, run_dir: Path,
                 (plan.get("summary") or {}).get("native_valid_plans", 0) < 1 or
                 not plan.get("seed_files")):
             return {"status": "prerequisite_missing", "reason": "frozen LLM plan lacks native validation"}
-        source_seeds = frozen_plan / "unified-corpus" / "seeds"
-        destination = run_dir / "unified-corpus" / "seeds"
-        for name in plan["seed_files"]:
-            if name.startswith(_LEGACY_SOLVER_SEED_PREFIX):
-                continue
-            shutil.copy2(source_seeds / name, destination / name)
-        planned_tasks = frozen_plan / "bundle" / "goal-tasks.json"
-        if planned_tasks.is_file():
-            shutil.copy2(planned_tasks, run_dir / "bundle" / "goal-tasks.json")
-        prepared = {"plan_id": plan["plan_id"], "summary": plan["summary"]}
-        if plan.get("checked_binary"):
+        if planning_enabled:
+            source_seeds = frozen_plan / "unified-corpus" / "seeds"
+            destination = run_dir / "unified-corpus" / "seeds"
+            for name in plan["seed_files"]:
+                if name.startswith(_LEGACY_SOLVER_SEED_PREFIX):
+                    continue
+                shutil.copy2(source_seeds / name, destination / name)
+            planned_tasks = frozen_plan / "bundle" / "goal-tasks.json"
+            if planned_tasks.is_file():
+                shutil.copy2(planned_tasks, run_dir / "bundle" / "goal-tasks.json")
+            prepared = {"plan_id": plan["plan_id"], "summary": plan["summary"]}
+        if oracle_enabled and plan.get("checked_binary"):
             target_binary = frozen_plan / plan["checked_binary"]
             if not target_binary.is_file():
                 return {"status": "prerequisite_missing", "reason": f"missing checked binary: {target_binary}"}
@@ -97,12 +103,12 @@ def _semantist_trial(root: Path, job: Job, run_dir: Path,
         "mutation_mode": mutation_mode or "combined",
         "semantic_ratio": semantic_ratio,
     }
-    if job.target.get("property_file"):
+    if flags.get("properties", True) and job.target.get("property_file"):
         frozen_property = build / "source" / "output-properties.json"
         if not frozen_property.is_file():
             raise FileNotFoundError(f"frozen output property missing: {frozen_property}")
         config["property_file"] = str(frozen_property)
-    if prepared:
+    if oracle_enabled:
         generated_oracle = plan_path(root, job.target["id"]) / "generated-oracle.json"
         if not generated_oracle.is_file():
             return {"status": "prerequisite_missing", "reason": f"missing generated oracle: {generated_oracle}"}
@@ -130,6 +136,7 @@ def _semantist_trial(root: Path, job: Job, run_dir: Path,
             os.environ["SEMANTIST_SEMANTIC_RATIO"] = previous_semantic_ratio
     report = json.loads((run_dir / "report.json").read_text(encoding="utf-8"))
     engine = json.loads((run_dir / "metrics" / "engine-summary.json").read_text(encoding="utf-8"))
+    task_progress = engine.get("task_progress") if isinstance(engine.get("task_progress"), list) else []
     online_start = report.get("online_start_offset_s") or 0.0
     all_findings = report.get("findings", [])
     findings = [item for item in all_findings
@@ -138,10 +145,10 @@ def _semantist_trial(root: Path, job: Job, run_dir: Path,
     preparation_costs = {
         "common_build_s": build_metadata.get("build_seconds"),
         "adapter_build_s": None,
-        "llm_planning_s": plan.get("planning_seconds") if prepared else 0,
-        "oracle_generation_s": plan.get("oracle_generation_seconds") if prepared else 0,
-        "checker_build_s": plan.get("checker_build_seconds") if prepared else 0,
-        "planning_review_s": plan.get("planning_review_seconds") if prepared else 0,
+        "llm_planning_s": plan.get("planning_seconds") if planning_enabled else 0,
+        "oracle_generation_s": plan.get("oracle_generation_seconds") if oracle_enabled else 0,
+        "checker_build_s": plan.get("checker_build_seconds") if oracle_enabled else 0,
+        "planning_review_s": plan.get("planning_review_seconds") if planning_enabled else 0,
     }
     shared = preparation_costs["common_build_s"]
     own = [preparation_costs[key] for key in
@@ -162,6 +169,7 @@ def _semantist_trial(root: Path, job: Job, run_dir: Path,
             "evidence_refs": (item.get("property_spec") or {}).get("evidence_refs", []),
             "source": item.get("goal", {}).get("source"),
             "first_candidate_online_s": candidate_online_s,
+            "trigger_frames": item.get("minimized_depth", item.get("depth")),
             "first_candidate_end_to_end_s": (round(amortized + candidate_online_s, 3)
                                                 if amortized is not None else None),
             "first_candidate_unamortized_s": (round(unamortized + candidate_online_s, 3)
@@ -203,12 +211,24 @@ def _semantist_trial(root: Path, job: Job, run_dir: Path,
         "llm_planning_review_cost": (plan.get("planning_review_seconds") if prepared else None),
         "llm_tokens": ((plan.get("tokens", 0) or 0) +
                        ((plan.get("oracle_generation") or {}).get("tokens", 0) or 0)
-                       if prepared else 0),
+                       if planning_enabled or oracle_enabled else 0),
         "planning_stage_confirmed": len(plan.get("planning_confirmed", [])) if prepared else 0,
         "feedback": {
             "native_edges": engine.get("native_edge_novelty", 0),
             "state_progress": engine.get("state_transition_novelty", 0),
             "finding_candidates": engine.get("candidates", 0),
+            "task_progress": task_progress,
+            "property_precondition_tasks": sum(
+                (item.get("target_type") == "property"
+                 or str(item.get("task_id", "")).startswith("property:"))
+                for item in task_progress
+                if isinstance(item, dict)),
+            "property_precondition_reached": sum(
+                (item.get("target_type") == "property"
+                 or str(item.get("task_id", "")).startswith("property:"))
+                and item.get("reached") is True
+                for item in task_progress
+                if isinstance(item, dict)),
             "shared_corpus": True,
             "events_file": "metrics/events.jsonl",
         },

@@ -1,0 +1,1 @@
+{"rule": "sysmac-function-temp-constant", "dialect": "sysmac", "reject_codes": ["E034"], "expected_output": "5\n"}

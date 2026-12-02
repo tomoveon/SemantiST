@@ -22,7 +22,7 @@ fn sanitize_name(name: &str) -> Result<String, Error> {
 // 主程序帮助文本。
 fn print_usage() {
     println!(
-        "usage: semantist [--target ./artifacts/build/targets/fuzz_target] [--function INC2] [--run-dir artifacts/runs/id] [--timeout-ms 1000]"
+        "usage: semantist [--target ./artifacts/build/targets/fuzz_target] [--function PICK [--run-dir artifacts/runs/id] [--timeout-ms 1000]"
     );
     println!(
         "  --run-dir PATH               use PATH/unified-corpus, target-corpus, findings and semantic artifacts"

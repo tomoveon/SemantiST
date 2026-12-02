@@ -7,19 +7,20 @@ from .ax import NamespaceFlatten
 from .codesys import (ChainedAssignment, EmptyStructInitializer, EndFunctionBlockKeyword, ExportLibraryBlock,
                       HeaderSemicolon)
 from .common import (ArrayInitializerBrackets, ElseIfKeyword, KeywordIdentifierRename, PouAccessModifier,
-                     StandardNameCollisionRename, VarBlockConstant)
+                     StandardNameCollisionRename, SysmacFunctionTempConstant, VarBlockConstant)
 from .scl import (BeginSeparator, BlockAttributes, BoolArrayView, CaseElseColon, ConstInline, DataBlock,
                   LocalPrefix, OrganizationBlock, QuotedIdentifier, Region, ShiftLiteralDword,
                   StandardFormalArguments, TimeLiteralUnderscore, TypeColon, TypedLiteralPrefix)
 from .namespaces import LibraryQualifier
 from .storage import VarInstMember, VarStatGlobal
-from .sysmac import EnEnoCall
+from .sysmac import EnEnoCall, ImplicitEnoCall, ImplicitEnoOutput
 from .structure import MemberReorder, PropertyAccessors, VarSectionReorder
 
 RULES: dict[str, Rule] = {
     rule.spec.id: rule
     for rule in (
         VarBlockConstant(),
+        SysmacFunctionTempConstant(),
         ArrayInitializerBrackets(),
         KeywordIdentifierRename(),
         StandardNameCollisionRename(),
@@ -53,6 +54,8 @@ RULES: dict[str, Rule] = {
         ShiftLiteralDword(),
         CaseElseColon(),
         EnEnoCall(),
+        ImplicitEnoOutput(),
+        ImplicitEnoCall(),
     )
 }
 

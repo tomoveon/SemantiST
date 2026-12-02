@@ -30,6 +30,9 @@ from . import rusty
 from .diagnostics import SourceIndex, locate, referenced_name
 
 MAX_ROUNDS = 60
+CODEGEN_RECOVERY_DIRECT_LIMIT = 24
+CODEGEN_RECOVERY_DEPENDENT_LIMIT = 64
+CODEGEN_RECOVERY_ATTEMPT_LIMIT = 64
 LLVM_BIN = Path(os.environ.get("SEMANTIST_LLVM_BIN", "/usr/lib/llvm-21/bin"))
 POU_KINDS = {"FUNCTION", "FUNCTION_BLOCK", "PROGRAM", "CLASS", "METHOD"}
 
@@ -111,7 +114,8 @@ def _culprit_prefix(texts, paths, spans, units, compile_prefix, start):
 
 
 def validate(texts: dict[str, str], work: Path, compatibility_sources: list[Path], native_inputs: list[str],
-             compiler_args: list[str], excluded: dict[tuple[str, str], str] | None = None) -> BuildEvidence:
+             compiler_args: list[str], excluded: dict[tuple[str, str], str] | None = None,
+             *, recover_links: bool = True, recover_codegen: bool = True) -> BuildEvidence:
     """``excluded`` maps (file, unit name) to the reason a unit is unsupported
     before compiling (detected constructs); such units start blanked."""
     work = work.resolve()
@@ -368,9 +372,139 @@ def validate(texts: dict[str, str], work: Path, compatibility_sources: list[Path
             unit.ir = "generated" if ok_ir else "failed"
     if ok_ir:
         _link(evidence, work, native_inputs)
+        if recover_links:
+            _recover_linked_units(evidence, work, unit_refs, compatibility_sources, native_inputs, compiler_args)
+        if recover_codegen:
+            _recover_codegen_units(evidence, texts, work, unit_refs, compatibility_sources, native_inputs,
+                                   compiler_args)
     for path in paths.values():
         path.unlink(missing_ok=True)
     return evidence
+
+
+def _recover_linked_units(evidence: BuildEvidence, work: Path, unit_refs, compatibility_sources: list[Path],
+                          native_inputs: list[str], compiler_args: list[str]) -> None:
+    if not evidence.undefined_symbols or not any(unit.link == "link_failed" and unit.kind in POU_KINDS
+                                                 for unit in evidence.units):
+        return
+    culprits = [(name, unit, result) for name, unit, result in unit_refs
+                if result.ir == "generated" and result.undefined_symbols]
+    if not culprits:
+        return
+    removed: dict[str, list[tuple[int, int]]] = collections.defaultdict(list)
+    for name, unit, _ in culprits:
+        removed[name].append((unit.start, unit.end))
+    retry_texts = {name: blank(text, removed[name]) for name, text in evidence.accepted_texts.items()}
+    retry = validate(retry_texts, work / "link-recovery", compatibility_sources, native_inputs,
+                     compiler_args, recover_links=False, recover_codegen=False)
+    linked = {(unit.file, unit.kind, unit.name, unit.line) for unit in retry.units
+              if unit.status == "ok" and unit.ir == "generated" and unit.link == "passed"}
+    recovered = []
+    if retry.executable is not None:
+        for unit in evidence.units:
+            if unit.link == "link_failed" and (unit.file, unit.kind, unit.name, unit.line) in linked:
+                unit.link = "passed"
+                recovered.append(unit.name)
+        evidence.accepted_texts = retry.accepted_texts
+        evidence.executable = retry.executable
+    evidence.rounds.append({"stage": "link_recovery", "excluded": [
+        {"file": name, "kind": unit.kind, "name": unit.qualified_name, "line": unit.line,
+         "undefined_symbols": result.undefined_symbols}
+        for name, unit, result in culprits], "linked": len(recovered),
+        "link_output": retry.link_output[-1000:]})
+
+
+def _recover_codegen_units(evidence: BuildEvidence, texts: dict[str, str], work: Path, unit_refs,
+                           compatibility_sources: list[Path], native_inputs: list[str],
+                           compiler_args: list[str]) -> None:
+    if evidence.executable is None or not evidence.accepted_texts:
+        return
+    candidates = [(name, unit, result) for name, unit, result in unit_refs
+                  if result.kind in {"FUNCTION", "FUNCTION_BLOCK"} and result.status == "codegen_error"
+                  and any(d.get("construct") == "unlocated_codegen_error" for d in result.diagnostics)]
+    if not candidates:
+        return
+
+    def key(result: UnitResult) -> tuple[str, str, str, int]:
+        return result.file, result.kind, result.name, result.line
+
+    def linked(units: list[UnitResult]) -> collections.Counter:
+        return collections.Counter(key(result) for result in units
+                                   if result.status == "ok" and result.ir == "generated" and result.link == "passed")
+
+    promoted = []
+    attempts = 0
+
+    def trial(group, label: str) -> list[str]:
+        nonlocal attempts
+        trial_texts = dict(evidence.accepted_texts)
+        valid = []
+        for name, unit, result in group:
+            current, original = trial_texts[name], texts[name]
+            if len(current) != len(original):
+                continue
+            trial_texts[name] = current[:unit.start] + original[unit.start:unit.end] + current[unit.end:]
+            valid.append(result)
+        if not valid:
+            return []
+        previous = linked(evidence.units)
+        retry = validate(trial_texts, work / "codegen-recovery" / label, compatibility_sources,
+                         native_inputs, compiler_args, recover_links=False, recover_codegen=False)
+        attempts += 1
+        rebuilt = linked(retry.units)
+        if retry.executable is None or not previous <= rebuilt:
+            return []
+        gained = [result for result in valid if rebuilt[key(result)] > previous[key(result)]]
+        if not gained:
+            return []
+        for result in gained:
+            result.status = "ok"
+            result.ir = "generated"
+            result.link = "passed"
+            result.diagnostics.clear()
+            result.undefined_symbols.clear()
+        evidence.accepted_texts = retry.accepted_texts
+        evidence.ir_path = retry.ir_path
+        evidence.executable = retry.executable
+        names = [result.name for result in gained]
+        promoted.extend(names)
+        return names
+
+    for number, candidate in enumerate(candidates[:CODEGEN_RECOVERY_DIRECT_LIMIT]):
+        if attempts >= CODEGEN_RECOVERY_ATTEMPT_LIMIT:
+            break
+        trial([candidate], f"direct-{number}")
+
+    reachable = {name.upper() for name in promoted}
+    dependents = []
+    selected = set()
+    while len(dependents) < CODEGEN_RECOVERY_DEPENDENT_LIMIT:
+        added = False
+        for name, unit, result in unit_refs:
+            if result.kind not in {"FUNCTION", "FUNCTION_BLOCK"} or result.status != "depends_on_unsupported" \
+                    or key(result) in selected:
+                continue
+            references = [referenced_name(rusty.Diagnostic("error", d.get("code", ""), d.get("message", "")))
+                          for d in result.diagnostics]
+            if not any(reference and reference.upper() in reachable for reference in references):
+                continue
+            dependents.append((name, unit, result))
+            selected.add(key(result))
+            reachable.add(result.name.upper())
+            added = True
+            if len(dependents) == CODEGEN_RECOVERY_DEPENDENT_LIMIT:
+                break
+        if not added:
+            break
+    for number, dependent in enumerate(dependents):
+        if attempts >= CODEGEN_RECOVERY_ATTEMPT_LIMIT:
+            break
+        if dependent[2].status == "depends_on_unsupported":
+            trial([dependent], f"dependent-{number}")
+    evidence.rounds.append({"stage": "codegen_recovery", "tried": attempts,
+                            "direct_candidates": len(candidates), "dependent_candidates": len(dependents),
+                            "attempt_limit": CODEGEN_RECOVERY_ATTEMPT_LIMIT,
+                            "promoted": promoted})
 
 
 _UNKNOWN_TYPE = re.compile(r"Unknown type: ([\w.]+)")
@@ -551,13 +685,16 @@ def _link(evidence: BuildEvidence, work: Path, native_inputs: list[str]) -> None
     graph = reference_graph(evidence.ir_path.read_text(encoding="utf-8", errors="replace"))
     names = {u.name.upper() for u in evidence.units if u.ir == "generated"}
     keep = sorted(s for s in graph if s.upper() in names or s.upper().split(".", 1)[0] in names
-                  or s.upper().removesuffix("__CTOR") in names)
+                  or s.upper().removesuffix("__CTOR") in names or s == "main")
     public = work / "library.public.ll"
     result = internalize(evidence.ir_path, public, keep)
     if result.returncode == 0:
         evidence.ir_path = public
-    main = work / "link_main.c"
-    main.write_text("int main(void) { return 0; }\n", encoding="utf-8")
+    entry = []
+    if "main" not in graph:
+        main = work / "link_main.c"
+        main.write_text("int main(void) { return 0; }\n", encoding="utf-8")
+        entry.append(str(main))
     executable = work / "link-check"
     compile_result = subprocess.run([clang, "-c", "-O0", "-Wno-override-module", str(evidence.ir_path), "-o",
                                      str(obj)], capture_output=True, text=True)
@@ -567,7 +704,7 @@ def _link(evidence: BuildEvidence, work: Path, native_inputs: list[str]) -> None
             if unit.ir == "generated":
                 unit.link = "object_failed"
         return
-    command = [clang, str(main), str(obj), *native_inputs, str(rusty.runtime_archive()), "-ldl", "-lpthread", "-lm",
+    command = [clang, *entry, str(obj), *native_inputs, str(rusty.runtime_archive()), "-ldl", "-lpthread", "-lm",
                "-Wl,--unresolved-symbols=report-all", "-o", str(executable)]
     result = subprocess.run(command, capture_output=True, text=True)
     output = result.stdout + result.stderr

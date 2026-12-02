@@ -1,0 +1,1 @@
+{"rule": "s7-bool-array-view", "dialect": "siemens-scl", "reject_codes": ["E037"], "expected_output": "1 0\n0 1\n"}

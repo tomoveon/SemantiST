@@ -13,6 +13,7 @@ import subprocess
 import time
 from pathlib import Path
 
+from fuzzer.corpus.frames import cold_action_frame, load_structural_seeds
 from fuzzer.experiments.artifacts import write_json
 from fuzzer.experiments.matrix import ROOT
 
@@ -68,7 +69,7 @@ def _build_icsquartz(common: Path, output: Path) -> None:
                   "-o", str(harness_object)], log)
     _run_checked([str(CLANG), "-g", "-O1",
                   f"-DICS_INPUT_SIZE={layout['size']}", f"-DICS_STATE_SIZE={state_size}",
-                  f"-DICS_DEFAULT_INPUT_BYTES={_c_initializer(_legal_default_input(layout))}",
+                  f"-DICS_DEFAULT_INPUT_BYTES={_c_initializer(_declared_default_input(common, layout))}",
                   "-c", str(ROOT / "benchmarks/experiments/icsquartz_bridge.c"),
                   "-o", str(bridge_object)], log)
     _run_checked([str(CLANGXX), "-g", "-O1", "-fsanitize=address,undefined",
@@ -81,24 +82,38 @@ def _build_icsquartz(common: Path, output: Path) -> None:
                   "-o", str(output / "fuzz_target")], log)
 
 
-def _legal_default_input(layout: dict) -> bytes:
+def _declared_default_input(common: Path, layout: dict) -> bytes:
+    """Cold-start frame from the benchmark's structural-seeds declaration.
+
+    Baselines receive the same declared starting shape the SemantiST engine
+    builds for a cold execution, so per-target input knowledge lives only in
+    the benchmark declaration.  A suite without a declaration starts from
+    generic zero fields, exactly like the engine's undeclared path.
+    """
+    bundle = common / "template" / "bundle"
+    abi = json.loads((bundle / "abi.json").read_text(encoding="utf-8"))
+    seeds = load_structural_seeds(bundle / "structural-seeds.json")
+    values = {name.upper(): value for name, value in cold_action_frame(abi, seeds).items()}
     data = bytearray(layout["size"])
-    name = layout["target"].upper()
-    if name in {"FSTRING_TO_BYTE", "FSTRING_TO_DWORD", "FSTRING_TO_MONTH",
-                "TRIM1", "TRIME", "IP4_DECODE"}:
-        field = next(field for field in layout["fields"] if field["spec"] == "STRING")
-        value = b"2#1" if name in {"FSTRING_TO_BYTE", "FSTRING_TO_DWORD"} else b"1"
-        data[field["offset"]:field["offset"] + len(value)] = value
-    elif name == "SCHEDULER_2":
-        for field in layout["fields"]:
-            if field["name"] in {"C0", "C1", "C2", "C3"}:
-                data[field["offset"]] = 1
-    elif name == "XML_READER":
-        ctrl = next(field for field in layout["fields"] if field["name"] == "CTRL")
-        # XML_CONTROL.COMMAND starts a parse; START_POS > STOP_POS ends it.
-        data[ctrl["offset"] + 1] = 0x80
-        data[ctrl["offset"] + 16] = 1
+    for field in layout["fields"]:
+        value = values.get(str(field["name"]).upper())
+        if value is None:
+            continue
+        raw = _value_bytes(value)
+        size = int(field["size"])
+        if raw:
+            offset = int(field["offset"])
+            data[offset:offset + min(len(raw), size)] = raw[:size]
     return bytes(data)
+
+
+def _value_bytes(value: str) -> bytes:
+    if value.lower().startswith("0x"):
+        return bytes.fromhex(value[2:])
+    # String defaults are plain text; numeric defaults are zero and add nothing.
+    if value in {"0", "0.0", ""}:
+        return b""
+    return value.encode("utf-8")
 
 
 def _c_initializer(data: bytes) -> str:
@@ -112,7 +127,7 @@ def build(tool: str, common: Path, output: Path) -> None:
     if tool == "aflpp":
         layout = json.loads((common / "build" / "common" / "input-layout.json").read_text(encoding="utf-8"))
         seed = output / "afl-seed"
-        seed.write_bytes(_legal_default_input(layout))
+        seed.write_bytes(_declared_default_input(common, layout))
         shutil.copy2(common / "build" / "common" / "fuzz_target", output / "fuzz_target")
         version_lines = subprocess.run(["afl-fuzz", "--version"], capture_output=True,
                                        text=True, check=False).stdout.strip().splitlines()

@@ -2,9 +2,12 @@
 
 This runner covers overall effectiveness, core ablations, scan-cycle guidance,
 budget sensitivity, and case/cost analysis. The
-last item reuses the other runs. The 20-target subset in
+last item reuses the other runs. The historical matrix has 3,000 unique
+search jobs. The extended paper matrix used by the two new launchers has
+4,510 unique jobs after reusing overlapping full/no-LLM and focus-target runs.
+The 20-target subset in
 `selection.json` was chosen from the OSCAT manifest by POU kind and manifest
-order, before search results. The unique matrix has 3,000 search jobs: 2,800 at
+order, before search results. The historical matrix has 2,800 jobs at
 300 seconds and 200 at 600 seconds. The formal `overall` main experiment is
 1,500 of those jobs (100 targets x 3 tools x 5 seeds, all at 300 seconds).
 A job reused by several comparisons runs
@@ -23,7 +26,7 @@ For a preliminary core-ablation check, run `bash benchmarks/experiments/run_abla
 It prepares 100 targets once and runs `full`, `no_llm`, and `no_stg`
 with seed 0 at 300 seconds each (300 trials). The three groups
 run concurrently on physical CPU IDs 0-7, 8-15, and 16-23, respectively.
-Each group runs four two-core trials at a time. The script checks that all 24
+Each group runs four two-core allocated trials at a time. The script checks that all 24
 CPU IDs are available and refer to distinct physical cores, then writes one
 summary after all three groups finish. This single-seed check is not the formal
 five-seed ablation result. Keep heavy host work off CPUs 0-23 and sibling
@@ -32,7 +35,7 @@ threads 64-87 during the run.
 For the full core ablation, run `bash benchmarks/experiments/run_ablation_full.sh`.
 It prepares 100 targets, then runs five seeds for each of three configurations
 (1,500 trials, 300 online seconds each). The groups run concurrently on
-physical CPU IDs 0-9, 10-19, and 20-29, with five two-core trials
+physical CPU IDs 0-9, 10-19, and 20-29, with five two-core allocated trials
 per group. The script builds a fresh combined image for each new experiment
 root and saves the build output in `image-build.log`. Its default image tag
 uses the experiment root name; `SEMANTIST_ABLATION_IMAGE` overrides that tag.
@@ -41,6 +44,61 @@ tag. The script reuses the existing image without rebuilding it.
 The groups are `full`, `no_llm`, and `no_stg`, in that CPU order.
 Use a new experiment root: older roots retain their original configuration names
 and results.
+
+The two paper ablations requested for the LLM and scan-cycle components have
+dedicated full launchers. `run_llm_ablation_full.sh` runs all five
+configurations (`full`, `no_llm`, `no_plan`, `no_oracle`, `no_stg`)
+across all 100 benchmark targets, five seeds and 300 seconds. Each new root
+prepares its own builds and LLM plans; plans from older overall roots are not
+reused. Frozen build inputs include the benchmark's declared structural seeds
+(see the OSCAT suite README); roots prepared before that declaration existed
+fail build-input validation and must not be reused for new configurations. `no_plan` keeps the generated Oracle while removing plan seed import;
+`no_oracle` keeps Planning while removing generated and declared property
+detection; `no_stg` keeps the LLM components while disabling STG guidance.
+Start it with:
+
+```bash
+bash benchmarks/experiments/run_llm_ablation_full.sh
+```
+
+The new LLM and multi-cycle launchers use the same two-core allocation per
+trial as the historical overall and core-ablation runs, so their search results
+remain directly comparable. The allocation is a container quota and CPU
+affinity contract. SemantiST's main Rust/LibAFL search loop is single-threaded;
+its second assigned CPU is available to the process but is not a second fuzzing
+worker. The `Campaign(jobs=2)` setting only allows two Python confirmation
+probes after candidates are found.
+
+`run_multicycle_full.sh` covers the 54 `FUNCTION_BLOCK` targets with
+`single_frame`, `ordinary_multiframe` and `guided_multiframe`, all with LLM
+planning disabled.  This isolates the benefit of allowing multiple frames
+from the benefit of cycle/state guidance. The three configurations run
+concurrently on disjoint physical CPU pools 0-9, 10-19 and 20-29, respectively.
+Each configuration runs five two-core trials at once (15 concurrent trials,
+30 physical cores total). The launcher checks physical core topology before
+preparation, waits for all three groups, then writes the summary:
+
+```bash
+bash benchmarks/experiments/run_multicycle_full.sh
+```
+
+Use `SEMANTIST_MULTICYCLE_CPU_POOLS="0-9 10-19 20-29"` to override the three
+pools. The previous singular `SEMANTIST_MULTICYCLE_CPU_POOL` variable is no
+longer accepted. Run the five-group LLM ablation and multi-cycle experiment
+sequentially with these default pools. This host has 64 physical cores and
+128 logical CPUs: CPU IDs 64-127 are SMT siblings of 0-63, so the two
+experiments cannot simultaneously reserve 80 distinct physical cores.
+
+Both launchers accept `SEMANTIST_*_ROOT`, `SEMANTIST_*_IMAGE`,
+`SEMANTIST_*_RESUME=1`, `SEMANTIST_*_JOBS`, CPU-pool variables, and matching
+build/plan-job variables. The five LLM-ablation configurations run concurrently
+on CPU pools 0-9, 10-19, 20-29, 30-39 and 40-49, so the default run uses 50
+physical cores. It prepares builds with `--build-jobs 8` and LLM plans serially
+with `--plan-jobs 1` to reduce concurrent load on the LLM endpoint.
+A resumed run must use its original root and image tag. The
+matrix names are `llm_ablation` and `multicycle_all`; inspect their frozen
+jobs with `python3 -m fuzzer.cli.experiment matrix --experiment ...` before
+starting a formal run.
 
 The `overall` comparison runs SemantiST `full` beside ICSQuartz and AFL++.
 Its SemantiST preparation and online search use the same non-symbolic path as
@@ -182,7 +240,8 @@ For a failed build or frozen plan, inspect `logs/builds/` or `logs/plans/`,
 then repeat the same prepare command with `--retry-failed` before any run.
 Each `requests/...json` records the target, tool, configuration, seed, online
 budget, frozen build/plan package paths, output directory, two assigned
-physical CPU IDs and memory limit.
+physical CPU IDs and memory limit. This resource allocation is identical for
+SemantiST in the historical and new experiments.
 
 One trial is one target, one tool, one random seed and one online budget.
 The three formal commands each select exactly 500 jobs, with at most five
@@ -192,6 +251,10 @@ and ICSQuartz 20-29. Each trial gets a distinct pair in its tool's pool and an
 distinct physical cores. Do not begin any run until the single prepare command
 has completed all 100 shared builds, 200 baseline adapter builds and 100
 frozen SemantiST plans.
+The two-core allocation is the historical and current experiment contract.
+SemantiST's native search loop remains one main fuzzing loop, so a completed
+300-second SemantiST trial normally reports about 300 CPU seconds; this is
+expected and does not mean that the trial was assigned only one CPU.
 Avoid heavy host work on CPUs 0-29 and sibling threads 64-93 during the run.
 The root remains on the `/home` disk; preserve it for summary and reruns.
 
@@ -248,9 +311,13 @@ an interface check only and does not alter the formal matrix.
 the generated Common PLC Harness. AFL++ uses two cooperating fuzz processes;
 ICSQuartz uses its two-core LibAFL launcher with its scan-cycle observer and
 mutation for function blocks. Both receive fixed-size raw ABI bytes and are
-replayed by their own native binary. AFL++ starts from its own raw ABI seed; ICSQuartz
-uses its internal initial-input generator. Neither adapter reads the SemantiST
-text frame corpus or semantic runtime artifacts.
+replayed by their own native binary. AFL++'s seed file and ICSQuartz's default
+input are the declared cold-start frame from the benchmark's
+`structural-seeds.json` — the same declared shape the SemantiST engine builds
+for a cold execution; suites without a declaration start from generic zero
+fields. Neither adapter reads the SemantiST
+text frame corpus or semantic runtime artifacts, and no adapter holds
+per-target input knowledge in code.
 
 Adapter commands are argument arrays with no shell interpolation. Supported
 placeholders for build commands include `{common_build}`, `{source}`,

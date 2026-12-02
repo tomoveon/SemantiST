@@ -1233,13 +1233,6 @@ def generate_harness(abi: TargetAbi, oracle_document: dict | None = None) -> str
 
 def generate_seed(abi: TargetAbi) -> str:
     lines: list[str] = []
-    values: dict[str, str] = {}
-    if abi.kind == "FUNCTION":
-        names = {param.name.upper() for param in abi.params}
-        if {"X", "D", "L", "U"} <= names:
-            values.update({"X": "0", "D": "0", "L": "1", "U": "1"})
-        if abi.name.upper() in {"FSTRING_TO_BYTE", "FSTRING_TO_DWORD"}:
-            values["IN"] = "2#1"
     for param in abi.params:
         if (param.block_kind == "VAR_INPUT" and param.constant) or param.block_kind == "VAR_IN_OUT":
             lines.append(f"{param.name},{type_token(param.spec)},{canonical_seed_value(param, default_value(param))}")
@@ -1247,7 +1240,7 @@ def generate_seed(abi: TargetAbi) -> str:
         for param in abi.params:
             if not (param.block_kind == "VAR_INPUT" and not param.constant):
                 continue
-            value = values.get(param.name.upper(), default_value(param))
+            value = default_value(param)
             if abi.kind != "FUNCTION" and param.spec.kind == "scalar" and param.spec.name in ("REAL", "LREAL"):
                 value = "1.0" if cycle else "0.0"
             elif abi.kind != "FUNCTION" and param.spec.kind == "scalar" and param.spec.name == "BOOL":

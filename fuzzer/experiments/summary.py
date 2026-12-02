@@ -44,6 +44,11 @@ def _first_time(result: dict, key: str) -> float | None:
     return min(numeric) if numeric else None
 
 
+def _trigger_frames(result: dict) -> list[int]:
+    values = [finding.get("trigger_frames") for finding in _findings(result)]
+    return [value for value in values if isinstance(value, int) and value > 0]
+
+
 def _preparation_costs(root: Path, entries: list[tuple[Job, dict]],
                        tool: str, configuration: str) -> dict:
     targets = {job.target["id"] for job, _ in entries}
@@ -62,7 +67,7 @@ def _preparation_costs(root: Path, entries: list[tuple[Job, dict]],
             adapter_file = root / "builds" / target_id / tool / "build-result.json"
             if adapter_file.is_file():
                 external.append(json.loads(adapter_file.read_text(encoding="utf-8")).get("build_seconds"))
-        elif CONFIGURATIONS[configuration]["llm"]:
+        elif CONFIGURATIONS[configuration].get("plan", CONFIGURATIONS[configuration]["llm"]):
             plan_file = plan_path(root, target_id) / "plan.json"
             if plan_file.is_file():
                 plan = json.loads(plan_file.read_text(encoding="utf-8"))
@@ -78,13 +83,15 @@ def _preparation_costs(root: Path, entries: list[tuple[Job, dict]],
             return None
         return round(sum(values), 3)
 
-    llm = tool == "semantist" and CONFIGURATIONS[configuration]["llm"]
+    config = CONFIGURATIONS[configuration]
+    llm = tool == "semantist" and config["llm"]
+    oracle = tool == "semantist" and config.get("oracle", config["llm"])
     return {
         "unique_common_build_seconds": total(common, len(targets)),
         "unique_adapter_build_seconds": total(external, len(targets)) if tool != "semantist" else None,
         "unique_llm_planning_seconds": total(planning, len(targets)) if llm else 0,
-        "unique_oracle_generation_seconds": total(oracle_generation, len(targets)) if llm else 0,
-        "unique_checker_build_seconds": total(checker_build, len(targets)) if llm else 0,
+        "unique_oracle_generation_seconds": total(oracle_generation, len(targets)) if oracle else 0,
+        "unique_checker_build_seconds": total(checker_build, len(targets)) if oracle else 0,
         "unique_llm_planning_review_seconds": total(planning_review, len(targets)) if llm else 0,
         "unique_llm_tokens": total(tokens, len(targets)) if llm else 0,
     }
@@ -199,6 +206,7 @@ def summarize(root: Path, jobs: list[Job]) -> dict:
                         if isinstance(result.get("phase_times_s", {}).get("online_search"), (int, float))]
         review_times = [result["phase_times_s"]["result_review"] for _, result in supported
                         if isinstance(result.get("phase_times_s", {}).get("result_review"), (int, float))]
+        trigger_frames = [value for _, result in supported for value in _trigger_frames(result)]
         reasons = defaultdict(int)
         for _, result in entries:
             if result.get("status") != "completed" and result.get("reason"):
@@ -220,6 +228,8 @@ def summarize(root: Path, jobs: list[Job]) -> dict:
                 _finding_counts(result)[0] > 0 for _, result in supported),
             "silent_runs_with_confirmed": sum(
                 _finding_counts(result)[1] > 0 for _, result in supported),
+            "ordinary_confirmed": sum(_finding_counts(result)[0] for _, result in supported),
+            "silent_confirmed": sum(_finding_counts(result)[1] for _, result in supported),
             "declared_property_runs_with_confirmed": sum(
                 _finding_counts(result)[1] > 0 for _, result in supported),
             "generated_property_exact_confirmed": sum(
@@ -234,6 +244,7 @@ def summarize(root: Path, jobs: list[Job]) -> dict:
             "median_first_candidate_online_s": _median([value for value in times if value is not None]),
             "median_first_candidate_end_to_end_s": _median([value for value in end_to_end_times if value is not None]),
             "median_first_candidate_unamortized_s": _median([value for value in unamortized_times if value is not None]),
+            "median_min_trigger_frames": _median(trigger_frames),
             "independent_defects_adjudicated": len(root_ids),
             "planning_stage_confirmed_locations": len(planning_locations),
             "all_pipeline_independent_defects_adjudicated": len(root_ids | planning_root_ids),
@@ -247,6 +258,12 @@ def summarize(root: Path, jobs: list[Job]) -> dict:
                                         for _, result in supported),
             "state_progress": sum(result.get("feedback", {}).get("state_progress", 0)
                                    for _, result in supported),
+            "property_precondition_tasks": sum(
+                result.get("feedback", {}).get("property_precondition_tasks", 0)
+                for _, result in supported),
+            "property_precondition_reached": sum(
+                result.get("feedback", {}).get("property_precondition_reached", 0)
+                for _, result in supported),
             "finding_candidates": sum(result.get("feedback", {}).get("finding_candidates", 0)
                                        for _, result in supported),
             "shared_corpus_runs": sum(bool(result.get("feedback", {}).get("shared_corpus"))
@@ -285,6 +302,8 @@ def summarize(root: Path, jobs: list[Job]) -> dict:
                     _finding_counts(item)[0] > 0 for item in target_supported),
                 "silent_runs_with_confirmed": sum(
                     _finding_counts(item)[1] > 0 for item in target_supported),
+                "ordinary_confirmed": sum(_finding_counts(item)[0] for item in target_supported),
+                "silent_confirmed": sum(_finding_counts(item)[1] for item in target_supported),
                 "declared_property_runs_with_confirmed": sum(
                     _finding_counts(item)[1] > 0 for item in target_supported),
                 "generated_property_exact_confirmed": sum(
@@ -304,6 +323,14 @@ def summarize(root: Path, jobs: list[Job]) -> dict:
                 "median_first_candidate_online_s": _median([
                     value for item in target_supported
                     if (value := _first_time(item, "first_candidate_online_s")) is not None]),
+                "median_min_trigger_frames": _median([
+                    value for item in target_supported for value in _trigger_frames(item)]),
+                "property_precondition_tasks": sum(
+                    item.get("feedback", {}).get("property_precondition_tasks", 0)
+                    for item in target_supported),
+                "property_precondition_reached": sum(
+                    item.get("feedback", {}).get("property_precondition_reached", 0)
+                    for item in target_supported),
                 "planning_stage_confirmed_locations": len({
                     _location_key(target_id, {"oracle": finding.get("oracle"),
                                               "property_id": finding.get("property_id"),

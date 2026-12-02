@@ -197,6 +197,23 @@ def build_targets(args: argparse.Namespace, layout: Layout) -> Path:
     return target_bin
 
 
+def _declared_structural_seeds(manifest: str | Path | None) -> Path | None:
+    """Path of the structural-seeds declaration referenced by a compatibility manifest.
+
+    The declaration is benchmark data: the manifest points at the file that
+    names which ABI struct types carry protocol-like records.  A manifest
+    without the key (or ``None``) means no declaration.
+    """
+    if not manifest:
+        return None
+    manifest_path = Path(manifest)
+    document = json.loads(manifest_path.read_text(encoding="utf-8"))
+    declared = document.get("structural_seeds")
+    if not declared:
+        return None
+    return manifest_path.resolve().parent / str(declared)
+
+
 def prepare_bundle(args: argparse.Namespace, layout: Layout) -> dict:
     import shutil
 
@@ -206,6 +223,11 @@ def prepare_bundle(args: argparse.Namespace, layout: Layout) -> dict:
     for name in ("execution-contract.json", "abi.json", "state-layout.json"):
         if (source_bundle / name).exists():
             shutil.copy2(source_bundle / name, bundle / name)
+    seeds_path = _declared_structural_seeds(getattr(args, "compatibility_manifest", None))
+    if seeds_path is not None:
+        if not seeds_path.is_file():
+            raise FileNotFoundError(f"structural-seeds declaration missing: {seeds_path}")
+        shutil.copy2(seeds_path, bundle / "structural-seeds.json")
     if not getattr(args, "no_symbolic", True) and (source_bundle / "klee").is_dir():
         shutil.copytree(source_bundle / "klee", bundle / "klee", dirs_exist_ok=True)
     contract = {}

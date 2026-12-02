@@ -619,23 +619,27 @@ class TypedLiteralPrefix(Rule):
 
 BIT_VIEW_BASES = {"BYTE": 1, "SINT": 1, "USINT": 1, "WORD": 2, "INT": 2, "UINT": 2, "DWORD": 4, "DINT": 4,
                   "UDINT": 4}
-_BOOL_VIEW = re.compile(r"cannot assign '(?P<base>\w+)' to 'ARRAY\[(?P<lo>-?\d+)\.\.(?P<hi>-?\d+)\] OF BOOL'")
+_BOOL_VIEW = re.compile(r"cannot assign '(?P<base>\w+)' to 'ARRAY\s*\[\s*(?P<lo>-?\d+)\s*\.\.\s*"
+                        r"(?P<hi>-?\d+)\s*\]\s*OF\s+BOOL'")
 
 
 def _declared_type(tokens, first: int, last: int, name: str) -> str | None:
-    """Type of ``name : TYPE`` declared in ``[first, last)`` (elementary types only)."""
+    """Type of ``name[, name...] : TYPE`` in ``[first, last)`` (elementary types only)."""
     for k in range(first, last - 2):
-        if tokens[k].upper == name and tokens[k + 1].text == ":" and tokens[k - 1].text != ".":
-            if tokens[k + 3].text in {";", ":="}:
-                return tokens[k + 2].upper
-            return None
+        if tokens[k].upper != name or tokens[k - 1].text == ".":
+            continue
+        end = k + 1
+        while end + 1 < last and tokens[end].text == "," and tokens[end + 1].kind == "identifier":
+            end += 2
+        if end + 2 < last and tokens[end].text == ":" and tokens[end + 2].text in {";", ":="}:
+            return tokens[end + 1].upper
     return None
 
 
 class BoolArrayView(Rule):
     spec = RuleSpec(
         id="s7-bool-array-view",
-        version=1,
+        version=3,
         title="v AT x : ARRAY[lo..hi] OF BOOL (x BYTE/WORD/DWORD/INT/DINT), v[c] -> x.%Xn in S7 byte order",
         level="L2",
         dialects=SCL,

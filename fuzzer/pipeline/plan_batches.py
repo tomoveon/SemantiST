@@ -71,7 +71,7 @@ def _example(abi: dict[str, Any], contract_id: str | None,
 
 def _fallback_coverage_seeds(campaign: Any, abi: dict[str, Any], effect: dict[str, Any]) -> int:
     """Seed ordinary coverage search when no defect task is available."""
-    base = campaign._default_action_frame(abi)
+    base = campaign._default_action_frame(abi, campaign._structural_seeds)
     variants = [dict(base)]
     for entry in [*abi.get("frame_fields", []),
                   *(item for item in abi.get("shared_fields", [])
@@ -278,7 +278,7 @@ def run_plan_batches(campaign: Any) -> None:
     max_frames = 1 if effect.get("mode") == "single_cycle" else 4 if effect.get("mode") == "unknown" else 128
     baseline_summary: dict[str, Any] = {"status": "not_observed"}
     try:
-        baseline = campaign.model.build([campaign._default_action_frame(abi)])
+        baseline = campaign.model.build([campaign._default_action_frame(abi, campaign._structural_seeds)])
         baseline_observation = _native_plan_observation(campaign, baseline, planning_deadline)
         if baseline_observation.returncode == 0 and not baseline_observation.timed_out:
             native_hits.update(baseline_observation.hits)
@@ -379,7 +379,8 @@ def run_plan_batches(campaign: Any) -> None:
             raw_batch = json.loads(response.content.strip())
             accepted, rejected = validate_plan_batch(
                 raw_batch, abi=abi, contract_id=contract_id, tasks=round_context,
-                seen_actions=seen_actions, max_plans=batch_size, max_frames=max_frames)
+                seen_actions=seen_actions, max_plans=batch_size, max_frames=max_frames,
+                seeds=campaign._structural_seeds)
         except (LlmError, PlanRejected, ValueError, TypeError, OSError) as error:
             rejected = [{"index": None, "plan": None, "reason": str(error)[:400]}]
             accepted = []
@@ -401,7 +402,8 @@ def run_plan_batches(campaign: Any) -> None:
                                        fields=concretized)
             try:
                 frames = expand_plan(plan, campaign._default_action_frame(abi), abi,
-                                     max_frames=max_frames)
+                                     max_frames=max_frames,
+                                     seeds=campaign._structural_seeds)
                 testcase = campaign.model.build(frames)
                 observation = _native_plan_observation(campaign, testcase, planning_deadline)
                 extended_frontier_frame = False

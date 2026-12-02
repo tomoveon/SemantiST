@@ -147,6 +147,115 @@ def test_library_build_rejects_unparsed_check_and_non_undefined_link_failure(
     assert linked.executable is None
 
 
+def test_library_link_uses_existing_main(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import subprocess
+
+    from compiler.intake import build as intake_build
+    from compiler.intake.build import BuildEvidence, UnitResult, _link
+
+    ir = tmp_path / "main.ll"
+    ir.write_text("define i32 @main() {\n  ret i32 0\n}\n", encoding="utf-8")
+    evidence = BuildEvidence([UnitResult("p.st", "PROGRAM", "main", 1, ir="generated")], [], ir, None)
+    monkeypatch.setattr(intake_build, "internalize", lambda *args: subprocess.CompletedProcess([], 1))
+    monkeypatch.setattr(rusty, "runtime_archive", lambda: tmp_path / "lib.a")
+    commands = []
+
+    def fake_run(command, **kwargs):
+        commands.append(command)
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    monkeypatch.setattr(intake_build.subprocess, "run", fake_run)
+    _link(evidence, tmp_path, [])
+    assert len(commands) == 2
+    assert "link_main.c" not in " ".join(commands[1])
+    assert not (tmp_path / "link_main.c").exists()
+    assert evidence.units[0].link == "passed"
+
+
+@pytest.mark.parametrize("linked", [True, False])
+def test_library_link_recovery_requires_rebuilt_subset_to_link(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, linked: bool) -> None:
+    from compiler.intake import build as intake_build
+    from compiler.intake.build import BuildEvidence, UnitResult, _recover_linked_units
+
+    source = ("FUNCTION Good : INT\nGood := 1;\nEND_FUNCTION\n"
+              "FUNCTION Bad : INT\nBad := MISSING();\nEND_FUNCTION\n")
+    refs = []
+    results = []
+    for unit in SourceIndex(source).units:
+        result = UnitResult("p.st", unit.kind, unit.name, unit.line, ir="generated",
+                            link="undefined_symbols" if unit.name == "Bad" else "link_failed",
+                            undefined_symbols=["MISSING"] if unit.name == "Bad" else [])
+        refs.append(("p.st", unit, result))
+        results.append(result)
+    evidence = BuildEvidence(results, [], tmp_path / "original.ll", None,
+                             undefined_symbols=["MISSING"], accepted_texts={"p.st": source})
+
+    def fake_validate(texts, work, profiles, natives, args, *, recover_links, recover_codegen):
+        assert not recover_links
+        assert not recover_codegen
+        assert "FUNCTION Good" in texts["p.st"]
+        assert "FUNCTION Bad" not in texts["p.st"]
+        assert texts["p.st"].count("\n") == source.count("\n")
+        return BuildEvidence([UnitResult("p.st", "FUNCTION", "Good", 1, ir="generated",
+                                         link="passed" if linked else "link_failed")], [], work / "library.ll",
+                             work / "link-check" if linked else None, accepted_texts=texts)
+
+    monkeypatch.setattr(intake_build, "validate", fake_validate)
+    _recover_linked_units(evidence, tmp_path, refs, [], [], [])
+    assert results[0].link == ("passed" if linked else "link_failed")
+    assert results[1].link == "undefined_symbols"
+    assert evidence.rounds[-1]["linked"] == int(linked)
+    assert ("FUNCTION Bad" not in evidence.accepted_texts["p.st"]) == linked
+
+
+@pytest.mark.parametrize("preserve_prior", [True, False])
+def test_codegen_recovery_requires_full_subset_to_link(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, preserve_prior: bool) -> None:
+    from compiler.intake import build as intake_build
+    from compiler.intake.build import BuildEvidence, UnitResult, _recover_codegen_units, blank
+
+    source = ("FUNCTION Good : INT\nGood := 1;\nEND_FUNCTION\n"
+              "FUNCTION CSET : INT\nCSET := 2;\nEND_FUNCTION\n"
+              "FUNCTION CCOS : INT\nCCOS := CSET();\nEND_FUNCTION\n")
+    refs = []
+    results = []
+    for unit in SourceIndex(source).units:
+        result = UnitResult("p.st", unit.kind, unit.name, unit.line,
+                            status="codegen_error" if unit.name == "CSET" else
+                            "depends_on_unsupported" if unit.name == "CCOS" else "ok",
+                            ir="generated" if unit.name == "Good" else "not_run",
+                            link="passed" if unit.name == "Good" else "not_run",
+                            diagnostics=([{"code": "CODEGEN", "construct": "unlocated_codegen_error",
+                                           "message": "unlocated error"}] if unit.name == "CSET" else
+                                         [{"code": "E048", "message": "Could not resolve reference to CSET"}]
+                                         if unit.name == "CCOS" else []))
+        refs.append(("p.st", unit, result))
+        results.append(result)
+    rejected = [(unit.start, unit.end) for _, unit, result in refs if result.status != "ok"]
+    accepted = blank(source, rejected)
+    evidence = BuildEvidence(results, [], tmp_path / "old.ll", tmp_path / "old-link",
+                             accepted_texts={"p.st": accepted})
+    calls = []
+
+    def fake_validate(texts, work, profiles, natives, args, *, recover_links, recover_codegen):
+        assert not recover_links and not recover_codegen
+        calls.append(work)
+        present = [unit for unit in SourceIndex(texts["p.st"]).units]
+        rebuilt = [UnitResult("p.st", unit.kind, unit.name, unit.line, ir="generated",
+                              link="link_failed" if unit.name == "Good" and not preserve_prior else "passed")
+                   for unit in present]
+        return BuildEvidence(rebuilt, [], work / "library.ll", work / "link-check", accepted_texts=texts)
+
+    monkeypatch.setattr(intake_build, "validate", fake_validate)
+    _recover_codegen_units(evidence, {"p.st": source}, tmp_path, refs, [], [], [])
+    assert [result.status for result in results] == (
+        ["ok", "ok", "ok"] if preserve_prior else ["ok", "codegen_error", "depends_on_unsupported"])
+    assert evidence.rounds[-1]["promoted"] == (["CSET", "CCOS"] if preserve_prior else [])
+    assert ("FUNCTION CCOS" in evidence.accepted_texts["p.st"]) == preserve_prior
+    assert len(calls) == (2 if preserve_prior else 1)
+
+
 def test_compatibility_report_names_non_undefined_link_failure() -> None:
     from compiler.intake.report import compatibility_report
 

@@ -14,10 +14,12 @@ cross-checked by a unit/regression test.
 
 from __future__ import annotations
 
+import json
 import re
 import math
 import struct
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
 
 from compiler.harness.abi import Param, TargetAbi, frame_action_params, shared_params
@@ -29,9 +31,84 @@ FRAME_SEPARATOR = b"\x1e"
 RESERVED_INIT = "__INIT"
 RESERVED_DT = "__DT"
 
+STRUCTURAL_SEEDS_SCHEMA = "semantist.structural-seeds/1.0.0"
+
 
 class FrameFormatError(ValueError):
     pass
+
+
+def load_structural_seeds(path: str | Path) -> dict[str, Any]:
+    """Load the benchmark-declared structural seeds from a bundle file.
+
+    Returns an empty mapping when the file is absent, which leaves every
+    aggregate at the generic zero seed.  A present but malformed or
+    unsupported declaration raises ``ValueError`` so benchmark data errors
+    surface immediately.
+    """
+    path = Path(path)
+    if not path.is_file():
+        return {}
+    document = json.loads(path.read_text(encoding="utf-8"))
+    version = document.get("schema_version")
+    if version != STRUCTURAL_SEEDS_SCHEMA:
+        raise ValueError(f"{path}: unsupported structural-seeds schema {version!r}")
+    for rule in document.get("structs") or []:
+        if not rule.get("type"):
+            raise ValueError(f"{path}: struct rule without a type")
+    for rule in document.get("frame_fields") or []:
+        if not rule.get("field") or not rule.get("seed_bytes"):
+            raise ValueError(f"{path}: frame-field rule without a field or seed_bytes")
+    return document
+
+
+def _struct_rule(seeds: Mapping[str, Any] | None, spec: Mapping[str, Any]) -> Mapping[str, Any] | None:
+    type_name = str(spec.get("name") or "").lower()
+    for rule in (seeds or {}).get("structs") or []:
+        if str(rule.get("type") or "").lower() == type_name:
+            return rule
+    return None
+
+
+def _declared_value(rule: Mapping[str, Any], key: str, member_path: str) -> Any:
+    """Value of the declared entry whose member-path suffix matches.
+
+    Keys are member-path suffixes (case-insensitive), so ``R_BUF.BUFFER``
+    matches any leaf whose path ends in ``r_buf.buffer``.
+    """
+    for name, value in (rule.get(key) or {}).items():
+        if member_path.endswith(str(name).lower()):
+            return value
+    return None
+
+
+def _hex_bytes(value: str) -> bytes:
+    text = str(value).strip().lower()
+    if not text.startswith("0x"):
+        raise ValueError(f"declared seed bytes must be 0x-prefixed hex, got {value!r}")
+    return bytes.fromhex(text[2:])
+
+
+def frame_field_seed(seeds: Mapping[str, Any] | None, name: str,
+                     spec: Mapping[str, Any]) -> str | None:
+    """Declared seed value for one frame field, or ``None`` when undeclared.
+
+    Matches the frame-field rules of a structural-seeds declaration by field
+    name once the field is at least ``min_bytes`` large.
+    """
+    if spec.get("kind") not in {"array", "opaque"}:
+        return None
+    byte_size = int(spec.get("byte_size") or spec.get("size") or 0)
+    for rule in (seeds or {}).get("frame_fields") or []:
+        if str(rule.get("field") or "").upper() != str(name).upper():
+            continue
+        if byte_size < int(rule.get("min_bytes") or 0):
+            continue
+        seed = str(rule.get("seed_bytes") or "")
+        if not seed.lower().startswith("0x"):
+            raise ValueError(f"declared seed_bytes must be 0x-prefixed hex, got {seed!r}")
+        return seed
+    return None
 
 
 def default_for_spec(spec: Mapping[str, Any]) -> str:
@@ -45,6 +122,39 @@ def default_for_spec(spec: Mapping[str, Any]) -> str:
     return "0x00"
 
 
+def cold_action_frame(abi: Mapping[str, Any],
+                      seeds: Mapping[str, Any] | None = None) -> dict[str, str]:
+    """Cold-start values for every controllable ABI action field.
+
+    VAR_IN_OUT fields live in ``shared_fields`` but are still per-frame
+    actions; including them keeps LLM and symbolic cold starts from silently
+    dropping scan-cycle inputs.  Declared field seeds and protocol-shaped
+    aggregate values come from the benchmark's structural-seeds declaration
+    (``seeds``); without one every field degrades to its generic zero
+    default.
+    """
+    entries = list(abi.get("frame_fields", []))
+    seen = {entry.get("name") for entry in entries}
+    entries.extend(
+        entry for entry in abi.get("shared_fields", [])
+        if entry.get("block_kind") == "VAR_IN_OUT" and entry.get("name") not in seen
+    )
+    values: dict[str, str] = {}
+    for entry in entries:
+        name = entry.get("name")
+        if not name:
+            continue
+        spec = entry.get("spec") or {}
+        declared = frame_field_seed(seeds, name, spec)
+        if declared is not None:
+            values[name] = declared
+        elif spec.get("kind") in {"opaque", "array"} and spec.get("members"):
+            values[name] = structured_default_for_spec(name, spec, seeds)
+        else:
+            values[name] = default_for_spec(spec)
+    return values
+
+
 def _put_little_endian(buffer: bytearray, offset: int, size: int, value: int) -> None:
     if offset < 0 or size <= 0 or offset + size > len(buffer):
         return
@@ -52,12 +162,16 @@ def _put_little_endian(buffer: bytearray, offset: int, size: int, value: int) ->
     buffer[offset:offset + size] = raw[:size]
 
 
-def structured_default_for_spec(name: str, spec: Mapping[str, Any]) -> str:
-    """Return a legal cold value for an aggregate with recognizable controls.
+def structured_default_for_spec(name: str, spec: Mapping[str, Any],
+                                seeds: Mapping[str, Any] | None = None) -> str:
+    """Return a legal cold value for an aggregate.
 
-    This is a structural seed, not a target-specific finding input. It keeps
-    the usual zero seed available while giving opaque protocol records a first
-    execution that reaches their parser or state transition. Later raw-byte
+    Every protocol-shaped byte written here comes from the benchmark's
+    structural-seeds declaration (``seeds``), keyed by the aggregate's ABI
+    type name: declared scalar member values, declared buffer payloads, and
+    declared element bytes for arrays whose source-level index 1 lowers to
+    the first physical ABI element.  The usual zero seed stays available (an
+    absent declaration leaves every member zero), and later raw-byte
     mutation is still free to clear or corrupt every byte.
     """
     if spec.get("kind") not in {"opaque", "array"} or not spec.get("members"):
@@ -66,7 +180,7 @@ def structured_default_for_spec(name: str, spec: Mapping[str, Any]) -> str:
     if capacity <= 0:
         return default_for_spec(spec)
     buffer = bytearray(capacity)
-    root_type = str(spec.get("name") or "").lower()
+    rule = _struct_rule(seeds, spec)
 
     def visit(parent: str, members: Iterable[Mapping[str, Any]], base: int = 0) -> None:
         for member in members:
@@ -75,47 +189,30 @@ def structured_default_for_spec(name: str, spec: Mapping[str, Any]) -> str:
             offset = base + int(member.get("offset") or 0)
             size = int(member.get("size") or child.get("byte_size") or child.get("size") or 0)
             path = f"{parent}.{member_name}" if parent else member_name
-            lower = member_name.lower()
+            lower_path = path.lower()
             if child.get("members"):
                 visit(path, child["members"], offset)
                 continue
-            if child.get("kind") == "array" and lower == "mailbox":
-                # IEC arrays in the network records are indexed from one; the
-                # generated ABI lowers MAILBOX[1] to the first physical byte.
-                if size > 0 and offset < len(buffer):
-                    buffer[offset] = 1
-                continue
             if child.get("kind") != "scalar":
-                if lower == "buffer" and offset < len(buffer):
-                    if "network_buffer_short" in root_type:
-                        payload = b"A,A\r\n"
-                    elif ".r_buf." in path.lower():
-                        payload = b"\x01\x20\x41"
-                    elif parent.lower().endswith("r_buf"):
-                        payload = b"<a/>"
-                    else:
-                        payload = b"\x00"
-                    buffer[offset:min(offset + len(payload), len(buffer))] = payload[:max(0, len(buffer) - offset)]
+                if rule is not None:
+                    declared = _declared_value(rule, "seed_bytes", lower_path)
+                    if declared is None:
+                        declared = _declared_value(rule, "seed_payloads", lower_path)
+                    if declared is not None:
+                        payload = _hex_bytes(declared)
+                        buffer[offset:min(offset + len(payload), len(buffer))] = \
+                            payload[:max(0, len(buffer) - offset)]
                 continue
-            value: int | None = None
-            if lower == "command":
-                value = 0x8001
-            elif lower == "state":
-                # The read side exercises the nested receive buffer. Raw
-                # mutation still covers the write state and arbitrary values.
-                value = 2
-            elif lower == "error_id":
-                value = 0
-            elif lower == "buf_size":
-                value = 128
-            elif lower == "size":
-                value = 5 if "network_buffer_short" in root_type else (65 if "r_buf" in path.lower() else 128)
-            elif lower in {"index", "start_pos"}:
-                value = 0
-            elif lower == "stop_pos":
-                value = 3
-            if value is not None:
-                _put_little_endian(buffer, offset, size, value)
+            if rule is not None:
+                declared = _declared_value(rule, "seed_members", lower_path)
+                if isinstance(declared, bool):
+                    raise ValueError("declared seed_members must be integers or 0x hex strings")
+                if isinstance(declared, int):
+                    _put_little_endian(buffer, offset, size, declared)
+                elif isinstance(declared, str):
+                    payload = _hex_bytes(declared)
+                    buffer[offset:min(offset + len(payload), len(buffer))] = \
+                        payload[:max(0, len(buffer) - offset)]
 
     visit(name, spec.get("members") or [])
     return "0x" + bytes(buffer).hex()

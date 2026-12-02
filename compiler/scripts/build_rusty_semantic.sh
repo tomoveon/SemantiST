@@ -9,7 +9,8 @@ PATCH_DIR="${ROOT}/compiler/toolchain/rusty-patches"
 # The patches form an ordered series: 0001 semantic metadata, 0002 ADR integer
 # arithmetic fix, 0003 dialect switch for byte pointer arithmetic, 0004 loop
 # temporaries of FOR/REPEAT inside an ACTION, 0005 C ABI extension of narrow
-# integer arguments, 0006 forwarding of ARRAY[*] parameters.
+# integer arguments, 0006 forwarding of ARRAY[*] parameters, 0007 bit-width
+# selection for ANY_BIT calls on arithmetic expressions.
 mapfile -t PATCHES < <(find "${PATCH_DIR}" -maxdepth 1 -name '*.patch' | sort)
 PROFILE="${SEMANTIST_RUSTY_PROFILE:-release}"
 CARGO_OUTPUT="${SEMANTIST_RUSTY_CARGO_TARGET_DIR:-${DESTINATION}/target}"

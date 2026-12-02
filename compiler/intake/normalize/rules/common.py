@@ -59,6 +59,44 @@ class VarBlockConstant(Rule):
                         [Edit(file, qualifier.start, qualifier.end, "(* " + qualifier.text + " *)")])
 
 
+class SysmacFunctionTempConstant(Rule):
+    spec = RuleSpec(
+        id="sysmac-function-temp-constant",
+        version=1,
+        title="FUNCTION VAR_TEMP CONSTANT -> VAR CONSTANT for one initialized local",
+        level="L2",
+        dialects=frozenset({"sysmac"}),
+        codes=frozenset({"E034"}),
+        premise="A function-local constant with an initializer is read-only for every invocation; "
+                "RuSTy supports the same constant declaration in a VAR section.",
+        not_applicable="Function blocks, programs, uninitialized constants, or sections with multiple declarations.",
+        equivalence="The initializer, constant qualifier and every use stay unchanged; only the local section "
+                    "keyword changes to the form accepted by RuSTy.",
+        probe="sysmac-function-temp-constant",
+    )
+
+    def propose(self, context: RuleContext, file: str, located: Located) -> Proposal | None:
+        if located.unit is None or located.unit.kind != "FUNCTION" or \
+                located.diagnostic.message != "This variable block does not support the CONSTANT modifier":
+            return None
+        index = context.indices[file]
+        tokens = index.significant
+        i = index.significant_index(located.offset)
+        if i + 3 >= len(tokens) or tokens[i].upper != "VAR_TEMP" or tokens[i + 1].upper != "CONSTANT" \
+                or not tokens[i + 2].is_word or tokens[i + 3].text != ":":
+            return None
+        limit = index.significant_index(located.unit.end - 1)
+        end = next((j for j in range(i + 4, limit) if tokens[j].upper == "END_VAR"), None)
+        if end is None:
+            return None
+        body = [token.text for token in tokens[i + 4:end]]
+        if body.count(":=") != 1 or body.count(";") != 1 or body[-1] != ";" \
+                or body.index(":=") >= body.index(";"):
+            return None
+        return Proposal(self.spec, (self.spec.id, file, tokens[i].start),
+                        [Edit(file, tokens[i].start, tokens[i].end, "VAR")])
+
+
 class ArrayInitializerBrackets(Rule):
     spec = RuleSpec(
         id="array-initializer-brackets",
