@@ -560,7 +560,7 @@ def main() -> int:
                              help="leave summary generation to a separate command after concurrent runs")
         sub.add_argument("--root", type=Path, default=ROOT / "artifacts/experiments")
         sub.add_argument("--experiment", choices=("overall", "core_ablation", "llm_ablation",
-                                                    "multicycle", "multicycle_all", "budget", "improvement"))
+                                                    "multicycle", "multicycle_all", "budget"))
         sub.add_argument("--target")
         sub.add_argument("--targets", help="comma-separated target ids for an explicit bounded smoke set")
         sub.add_argument("--tool", choices=("semantist", "icsquartz", "aflpp"))

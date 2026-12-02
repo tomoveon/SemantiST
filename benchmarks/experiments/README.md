@@ -140,19 +140,6 @@ native semantic feedback directs mutation; virtual time and
 prefix snapshots make repeated multi-scan execution controllable and cheaper.
 Only runtime evidence followed by cold replay establishes a finding.
 
-For the development improvement check, run `bash benchmarks/experiments/run_improvement.sh`.
-`improvement_targets.json` freezes the 36 FUNCTION_BLOCK targets with zero
-confirmed SemantiST findings across all five `overall/full/300s` trials in
-`overall-20261110T111746`. The script verifies this selection against that
-result, then prepares and runs one `seed=0`, 100-second SemantiST trial per
-target in a new `artifacts/experiments/improvement-*` root. The `improved`
-configuration keeps the two LLM phases and native STG guidance, without KLEE.
-Four concurrent trials use eight distinct physical cores. This is
-an exploratory development run, not a matched overall comparison. The script
-also writes `candidate_recheck.json` after independently replaying saved
-native candidates. Numeric boundary observations are tracked separately from
-findings because integer wrapping is exploratory under the execution contract.
-
 The earlier hand-written `FILTER_MAV_DW` property remains available for
 standalone opt-in use through `--property-file`; it is not part of the formal
 ablation manifest. Generated and opt-in property findings appear under
@@ -165,14 +152,7 @@ A changed manifest or source file requires a new experiment root.
 SemantiST online trials use one native executor, one feedback stream, and one
 shared corpus. `combined` uses a fixed semantic/raw split of 30%/70%; use
 `--mutation-mode semantic-only|byte-only|combined` and
-`--semantic-ratio 0.30` to select the operator mix. The fixed-seed smoke set
-for SMTP_CLIENT, IRTRANS_DECODE, NET_VAR_BUFFER, XML_READER, PARSET, and a
-multi-cycle SEQUENCE_64 target is described in
-[`mutation_short.md`](mutation_short.md). It is separate from the 20-target
-100-second development pilot and the formal matrix.
-The historical development record, which predates the current formal trial
-configuration, is in
-[`semantist_reduction_report.md`](semantist_reduction_report.md).
+`--semantic-ratio 0.30` to select the operator mix.
 
 The image includes the SemantiST toolchain, AFL++ 4.09c and the pinned
 ICSQuartz engine from `semantist-icsquartz-env:8021bd4`. Then inspect or smoke

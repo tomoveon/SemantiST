@@ -89,7 +89,6 @@ def make_matrix(manifest: Path = MANIFEST, selection: Path = SELECTION,
 
 CONFIGURATIONS = {
     "full": {"llm": True, "no_symbolic": True},
-    "improved": {"llm": True, "no_symbolic": True},
     "no_llm": {"llm": False, "no_symbolic": True},
     # ``llm`` controls plan/seed import.  ``oracle`` controls both generated
     # properties and the checked binary.  ``plan`` says that preparation must
